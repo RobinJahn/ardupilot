@@ -306,8 +306,6 @@ public:
 
     // Run the angular velocity controller with a specified timestep and rate target. Must be implemented by derived class.
     virtual void rate_controller_run_dt(const Vector3f& gyro_rads, float dt, const Vector3f& ang_vel_body_rads) { AP_BoardConfig::config_error("rate_controller_run_dt() must be defined"); };
-    // Run the angular velocity controller with a specified timestep on the current rate target.
-    void rate_controller_run_dt(const Vector3f& gyro_rads, float dt) { rate_controller_run_dt(gyro_rads, dt, _ang_vel_body_rads); }
 
     // record the per-loop sysid inputs and gain scales for a rate controller running on another thread
     virtual void record_rate_modifiers() {}
