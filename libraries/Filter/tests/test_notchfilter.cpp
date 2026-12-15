@@ -404,4 +404,116 @@ TEST(NotchFilterTest, HarmonicNotchMaxFilters)
     filter.apply(1.0);
 }
 
+/*
+  run a harmonic notch over a slow, large signal and return the largest
+  difference between output and input. None of the notches is near the
+  signal, so the output should follow the input. With change_count the
+  number of notch centres changes every 0.1s, as it does when the notch
+  follows FFT peaks that come and go
+ */
+static float harmonic_notch_passband_error(uint16_t harmonics, uint16_t options, bool change_count)
+{
+    const uint16_t rate_hz = 4000;
+    const float signal_freq_hz = 3;
+    const float signal_amplitude = 200;
+    const float centers[3] { 145, 200, 280 };
+    const uint8_t num_centers[] { 3, 2, 3, 1, 3, 0, 3, 2, 1, 2, 3 };
+    const uint32_t phase_samples = rate_hz / 10;
+    // the notch centres are updated at 400Hz
+    const uint32_t update_interval = 10;
+
+    HarmonicNotchFilterParams notch_params {};
+    notch_params.set_options(options | uint16_t(HarmonicNotchFilterParams::Options::DynamicHarmonic));
+    notch_params.set_attenuation(40);
+    notch_params.set_bandwidth_hz(36);
+    notch_params.set_center_freq_hz(110);
+    notch_params.set_freq_min_ratio(1.0);
+
+    HarmonicNotchFilter<float> filter {};
+    filter.allocate_filters(ARRAY_SIZE(centers), harmonics, notch_params.num_composite_notches());
+    filter.init(rate_hz, notch_params);
+    // start all filters from the first sample
+    filter.update(ARRAY_SIZE(centers), centers);
+    filter.reset();
+
+    float max_err = 0;
+    uint32_t n = 0;
+    for (const uint8_t count : num_centers) {
+        for (uint32_t i=0; i<phase_samples; i++, n++) {
+            if (i % update_interval == 0) {
+                filter.update(change_count ? count : ARRAY_SIZE(centers), centers);
+            }
+            const float sample = signal_amplitude * sinf(2 * M_PI * signal_freq_hz * n / rate_hz);
+            const float v = filter.apply(sample);
+            max_err = MAX(max_err, fabsf(v - sample));
+        }
+    }
+    return max_err;
+}
+
+/*
+  test that a notch which is switched back on does not start from the
+  state it had when it last ran. A notch doing that rings with an
+  amplitude of the change in the input since then, here up to 50 times
+  the error of the notches which stay on
+ */
+TEST(NotchFilterTest, HarmonicNotchCountChangeTest)
+{
+    const uint16_t triple = uint16_t(HarmonicNotchFilterParams::Options::TripleNotch);
+    // single notch per centre
+    EXPECT_LT(harmonic_notch_passband_error(1, 0, true), 1.2 * harmonic_notch_passband_error(1, 0, false));
+    // triple notch per centre
+    EXPECT_LT(harmonic_notch_passband_error(1, triple, true), 1.2 * harmonic_notch_passband_error(1, triple, false));
+    // first and second harmonic of each centre
+    EXPECT_LT(harmonic_notch_passband_error(3, 0, true), 1.2 * harmonic_notch_passband_error(3, 0, false));
+}
+
+/*
+  check that a notch which is switched off stops filtering and that it
+  filters again once it is switched back on
+ */
+TEST(NotchFilterTest, HarmonicNotchReenableTest)
+{
+    const uint16_t rate_hz = 4000;
+    const float tone_amplitude = 10;
+    const float centers[3] { 145, 200, 280 };
+    // the tone sits on the third notch
+    const float tone_freq_hz = centers[2];
+    // phases of 0.2s each with this many notch centres
+    const uint8_t num_centers[] { 3, 2, 3 };
+    const uint32_t phase_samples = rate_hz / 5;
+    const uint32_t update_interval = 10;
+
+    HarmonicNotchFilterParams notch_params {};
+    notch_params.set_options(uint16_t(HarmonicNotchFilterParams::Options::DynamicHarmonic));
+    notch_params.set_attenuation(40);
+    notch_params.set_bandwidth_hz(36);
+    notch_params.set_center_freq_hz(110);
+    notch_params.set_freq_min_ratio(1.0);
+
+    HarmonicNotchFilter<float> filter {};
+    filter.allocate_filters(ARRAY_SIZE(centers), 1, notch_params.num_composite_notches());
+    filter.init(rate_hz, notch_params);
+
+    // largest output in the second half of each phase
+    float v_max[ARRAY_SIZE(num_centers)] {};
+    uint32_t n = 0;
+    for (uint8_t p=0; p<ARRAY_SIZE(num_centers); p++) {
+        for (uint32_t i=0; i<phase_samples; i++, n++) {
+            if (i % update_interval == 0) {
+                filter.update(num_centers[p], centers);
+            }
+            const float v = filter.apply(tone_amplitude * sinf(2 * M_PI * tone_freq_hz * n / rate_hz));
+            if (i >= phase_samples / 2) {
+                v_max[p] = MAX(v_max[p], fabsf(v));
+            }
+        }
+    }
+    // 40dB of attenuation leaves a hundredth of the tone
+    EXPECT_LT(v_max[0], tone_amplitude * 0.02);
+    // the other two notches pass most of it
+    EXPECT_GT(v_max[1], tone_amplitude * 0.8);
+    EXPECT_LT(v_max[2], tone_amplitude * 0.02);
+}
+
 AP_GTEST_MAIN()
