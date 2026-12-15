@@ -2385,6 +2385,15 @@ void AP_InertialSensor::HarmonicNotch::update_freq_hz(float scaled_freq)
 
 // Update the harmonic notch frequency
 void AP_InertialSensor::HarmonicNotch::update_frequencies_hz(uint8_t num_freqs, const float scaled_freq[]) {
+#if HAL_GYROFFT_ENABLED
+    if (per_axis_fft) {
+        // frequencies which are not from the FFT are for all axes
+        for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+            update_axis_frequencies_hz(axis, num_freqs, scaled_freq);
+        }
+        return;
+    }
+#endif
     // note that we allow zero through, which will disable the notch
     for (uint8_t i = 0; i < num_freqs; i++) {
         calculated_notch_freq_hz[i] = fabsf(scaled_freq[i]);
@@ -2400,7 +2409,7 @@ static_assert(XYZ_AXIS_COUNT * AP_HAL::DSP::MAX_TRACKED_PEAKS <= INS_MAX_NOTCHES
 // Update the harmonic notch frequencies of one gyro axis, used when each axis follows its own FFT peaks
 void AP_InertialSensor::HarmonicNotch::update_axis_frequencies_hz(uint8_t axis, uint8_t num_freqs, const float scaled_freq[])
 {
-    if (axis >= XYZ_AXIS_COUNT) {
+    if (!per_axis_fft || axis >= XYZ_AXIS_COUNT) {
         return;
     }
     num_freqs = MIN(num_freqs, num_dynamic_notches);
@@ -2419,8 +2428,8 @@ void AP_InertialSensor::HarmonicNotch::allocate_axis_filters(uint8_t instance, f
 {
     HarmonicNotchFilterFloat *axes = NEW_NOTHROW HarmonicNotchFilterFloat[XYZ_AXIS_COUNT];
     if (axes == nullptr) {
-        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Failed to allocate per-axis notch filter");
-        return;
+        // without them the notch would pass the gyro through unfiltered
+        AP_BoardConfig::allocation_error("per-axis notch filter");
     }
     for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
         axes[axis].allocate_filters(num_dynamic_notches, params.harmonics(), params.num_composite_notches());
