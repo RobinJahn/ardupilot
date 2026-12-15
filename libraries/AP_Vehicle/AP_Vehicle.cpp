@@ -896,6 +896,15 @@ void AP_Vehicle::update_dynamic_notch(AP_InertialSensor::HarmonicNotch &notch)
             // set the harmonic notch filter frequency scaled on measured frequency
             if (notch.params.hasOption(HarmonicNotchFilterParams::Options::DynamicHarmonic)) {
                 float notches[INS_MAX_NOTCHES];
+                if (notch.per_axis_fft) {
+                    // each gyro axis has its own notches, an axis without a peak has none
+                    for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+                        const uint8_t axis_peaks = gyro_fft.get_axis_noise_center_frequencies_hz(axis, notch.num_dynamic_notches, notches);
+                        notch.update_axis_frequencies_hz(axis, axis_peaks, notches);
+                    }
+                    notch.set_inactive(false);
+                    break;
+                }
                 const uint8_t peaks = gyro_fft.get_weighted_noise_center_frequencies_hz(notch.num_dynamic_notches, notches);
 
                 if (peaks > 0) {
