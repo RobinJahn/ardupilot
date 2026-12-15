@@ -118,6 +118,7 @@ public:
         TripleNotch = 1<<4,
         TreatLowAsMin = 1<<5,
         QuintupleNotch = 1<<6,
+        FFTPerAxis = 1<<7,
     };
 
     HarmonicNotchFilterParams(void);
@@ -182,4 +183,5 @@ private:
 };
 
 typedef HarmonicNotchFilter<Vector3f> HarmonicNotchFilterVector3f;
+typedef HarmonicNotchFilter<float> HarmonicNotchFilterFloat;
 
