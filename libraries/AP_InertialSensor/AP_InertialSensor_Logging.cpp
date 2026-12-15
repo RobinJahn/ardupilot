@@ -143,7 +143,7 @@ bool AP_InertialSensor::BatchSampler::Write_ISBD() const
 
 #if AP_INERTIALSENSOR_HARMONICNOTCH_ENABLED
 // @LoggerMessage: FTN
-// @Description: Filter Tuning Message - per motor
+// @Description: Filter Tuning Message - per motor. With per-axis FFT notches NF1 to NF3 are for roll, NF4 to NF6 for pitch and NF7 to NF9 for yaw, zero for a notch that is off
 // @Field: TimeUS: microseconds since system startup
 // @Field: I: instance
 // @Field: NDn: number of active harmonic notches

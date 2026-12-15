@@ -1047,6 +1047,9 @@ AP_InertialSensor::init(uint16_t loop_rate)
 #if HAL_GYROFFT_ENABLED
             if (notch.params.tracking_mode() == HarmonicNotchDynamicMode::UpdateGyroFFT) {
                 notch.num_dynamic_notches = AP_HAL::DSP::MAX_TRACKED_PEAKS; // only 3 peaks supported currently
+                // each gyro axis can follow its own peaks
+                notch.per_axis_fft = fft_enabled && notch.params.enabled() &&
+                    notch.params.hasOption(HarmonicNotchFilterParams::Options::FFTPerAxis);
             } else
 #endif
             {
@@ -1092,6 +1095,13 @@ AP_InertialSensor::init(uint16_t loop_rate)
         if (_use(i)) {
             for (auto &notch : harmonic_notches) {
                 if (notch.params.enabled() || fft_enabled) {
+#if HAL_GYROFFT_ENABLED
+                    if (notch.per_axis_fft) {
+                        // the per-axis filters take the place of the filter for all three axes
+                        notch.allocate_axis_filters(i, _gyro_raw_sample_rates[i]);
+                        continue;
+                    }
+#endif
                     notch.filter[i].allocate_filters(notch.num_dynamic_notches,
                                                      notch.params.harmonics(), notch.params.num_composite_notches());
                     // initialise default settings, these will be subsequently changed in AP_InertialSensor_Backend::update_gyro()
@@ -1862,15 +1872,35 @@ void AP_InertialSensor::_save_gyro_calibration()
  */
 void AP_InertialSensor::HarmonicNotch::update_params(uint8_t instance, bool converging, float gyro_rate)
 {
+#if HAL_GYROFFT_ENABLED
+    HarmonicNotchFilterFloat *axes = axis_filter[instance];
+#endif
     if (!is_equal(last_bandwidth_hz[instance], params.bandwidth_hz()) ||
         !is_equal(last_attenuation_dB[instance], params.attenuation_dB()) ||
         !is_equal(last_center_freq_hz[instance], params.center_freq_hz()) ||
         converging) {
         filter[instance].init(gyro_rate, params);
+#if HAL_GYROFFT_ENABLED
+        if (axes != nullptr) {
+            for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+                axes[axis].init(gyro_rate, params);
+            }
+        }
+#endif
         last_center_freq_hz[instance] = params.center_freq_hz();
         last_bandwidth_hz[instance] = params.bandwidth_hz();
         last_attenuation_dB[instance] = params.attenuation_dB();
     }
+
+#if HAL_GYROFFT_ENABLED
+    if (axes != nullptr) {
+        // each axis has its own frequencies, and none when the FFT has no peak on it
+        for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+            axes[axis].update(num_axis_notch_frequencies[axis], &calculated_notch_freq_hz[axis * num_dynamic_notches]);
+        }
+        return;
+    }
+#endif
 
     if (params.tracking_mode() != HarmonicNotchDynamicMode::Fixed) {
         if (num_calculated_notch_frequencies > 1) {
@@ -2340,6 +2370,15 @@ void AP_InertialSensor::acal_update()
 */
 void AP_InertialSensor::HarmonicNotch::update_freq_hz(float scaled_freq)
 {
+#if HAL_GYROFFT_ENABLED
+    if (per_axis_fft) {
+        // a single frequency, such as the fixed one used with a zero reference, is for all axes
+        for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+            update_axis_frequencies_hz(axis, 1, &scaled_freq);
+        }
+        return;
+    }
+#endif
     calculated_notch_freq_hz[0] = fabsf(scaled_freq);
     num_calculated_notch_frequencies = 1;
 }
@@ -2353,6 +2392,43 @@ void AP_InertialSensor::HarmonicNotch::update_frequencies_hz(uint8_t num_freqs, 
     // any uncalculated frequencies will float at the previous value or the initialized freq if none
     num_calculated_notch_frequencies = num_freqs;
 }
+
+#if HAL_GYROFFT_ENABLED
+// the frequencies of the three gyro axes have to fit into calculated_notch_freq_hz
+static_assert(XYZ_AXIS_COUNT * AP_HAL::DSP::MAX_TRACKED_PEAKS <= INS_MAX_NOTCHES, "too many FFT peaks for per-axis notches");
+
+// Update the harmonic notch frequencies of one gyro axis, used when each axis follows its own FFT peaks
+void AP_InertialSensor::HarmonicNotch::update_axis_frequencies_hz(uint8_t axis, uint8_t num_freqs, const float scaled_freq[])
+{
+    if (axis >= XYZ_AXIS_COUNT) {
+        return;
+    }
+    num_freqs = MIN(num_freqs, num_dynamic_notches);
+    // the frequencies of the three axes follow each other, which is also how they are logged.
+    // Zero is logged for a notch that is off
+    float *axis_freq = &calculated_notch_freq_hz[axis * num_dynamic_notches];
+    for (uint8_t i = 0; i < num_dynamic_notches; i++) {
+        axis_freq[i] = i < num_freqs ? fabsf(scaled_freq[i]) : 0.0f;
+    }
+    num_axis_notch_frequencies[axis] = num_freqs;
+    num_calculated_notch_frequencies = XYZ_AXIS_COUNT * num_dynamic_notches;
+}
+
+// allocate and initialise the per-axis filters of an IMU
+void AP_InertialSensor::HarmonicNotch::allocate_axis_filters(uint8_t instance, float gyro_rate)
+{
+    HarmonicNotchFilterFloat *axes = NEW_NOTHROW HarmonicNotchFilterFloat[XYZ_AXIS_COUNT];
+    if (axes == nullptr) {
+        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Failed to allocate per-axis notch filter");
+        return;
+    }
+    for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+        axes[axis].allocate_filters(num_dynamic_notches, params.harmonics(), params.num_composite_notches());
+        axes[axis].init(gyro_rate, params);
+    }
+    axis_filter[instance] = axes;
+}
+#endif // HAL_GYROFFT_ENABLED
 
 // setup the notch for throttle based tracking, called from FFT based tuning
 bool AP_InertialSensor::setup_throttle_gyro_harmonic_notch(float center_freq_hz, float lower_freq_hz, float ref, uint8_t harmonics)

@@ -449,6 +449,12 @@ public:
     public:
         HarmonicNotchFilterParams params;
         HarmonicNotchFilterVector3f filter[INS_MAX_INSTANCES];
+#if HAL_GYROFFT_ENABLED
+        // true if each gyro axis follows the FFT peaks of that axis (the FFTPerAxis option)
+        bool per_axis_fft;
+        // one filter per gyro axis for each IMU, used in place of filter when per_axis_fft is set
+        HarmonicNotchFilterFloat *axis_filter[INS_MAX_INSTANCES];
+#endif
 
         uint8_t num_dynamic_notches;
 
@@ -462,6 +468,37 @@ public:
         // Update the harmonic notch frequencies
         void update_freq_hz(float scaled_freq);
         void update_frequencies_hz(uint8_t num_freqs, const float scaled_freq[]);
+#if HAL_GYROFFT_ENABLED
+        // Update the harmonic notch frequencies of one gyro axis
+        void update_axis_frequencies_hz(uint8_t axis, uint8_t num_freqs, const float scaled_freq[]);
+        // allocate and initialise the per-axis filters of an IMU
+        void allocate_axis_filters(uint8_t instance, float gyro_rate);
+#endif
+
+        // apply the notch to a gyro sample of an IMU
+        Vector3f apply(uint8_t instance, const Vector3f &gyro) {
+#if HAL_GYROFFT_ENABLED
+            auto *axes = axis_filter[instance];
+            if (axes != nullptr) {
+                return Vector3f{axes[0].apply(gyro.x), axes[1].apply(gyro.y), axes[2].apply(gyro.z)};
+            }
+#endif
+            return filter[instance].apply(gyro);
+        }
+
+        // restart the notch of an IMU from the next sample
+        void reset(uint8_t instance) {
+#if HAL_GYROFFT_ENABLED
+            auto *axes = axis_filter[instance];
+            if (axes != nullptr) {
+                for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+                    axes[axis].reset();
+                }
+                return;
+            }
+#endif
+            filter[instance].reset();
+        }
 
         // enable/disable the notch
         void set_inactive(bool _inactive) {
@@ -478,6 +515,11 @@ public:
         float last_bandwidth_hz[INS_MAX_INSTANCES];
         float last_attenuation_dB[INS_MAX_INSTANCES];
         bool inactive;
+#if HAL_GYROFFT_ENABLED
+        // number of frequencies of each gyro axis in calculated_notch_freq_hz when per_axis_fft is set.
+        // The frequencies of axis n start at calculated_notch_freq_hz[n * num_dynamic_notches]
+        uint8_t num_axis_notch_frequencies[XYZ_AXIS_COUNT];
+#endif
     } harmonic_notches[HAL_INS_NUM_HARMONIC_NOTCH_FILTERS];
 #endif  // AP_INERTIALSENSOR_HARMONICNOTCH_ENABLED
 

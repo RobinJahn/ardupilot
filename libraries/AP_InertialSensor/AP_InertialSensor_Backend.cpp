@@ -243,9 +243,9 @@ Vector3f AP_InertialSensor_Backend::apply_gyro_filters(const uint8_t instance, c
         if (inactive) {
             // while inactive we reset the filter so when it activates the first output
             // will be the first input sample
-            notch.filter[instance].reset();
+            notch.reset(instance);
         } else {
-            gyro_filtered = notch.filter[instance].apply(gyro_filtered);
+            gyro_filtered = notch.apply(instance, gyro_filtered);
         }
         save_gyro_window(instance, gyro_filtered, filter_phase++);
     }
@@ -262,7 +262,7 @@ Vector3f AP_InertialSensor_Backend::apply_gyro_filters(const uint8_t instance, c
 #endif
 #if AP_INERTIALSENSOR_HARMONICNOTCH_ENABLED
         for (auto &notch : _imu.harmonic_notches) {
-            notch.filter[instance].reset();
+            notch.reset(instance);
         }
 #endif
         gyro_filtered = _imu._gyro_filtered[instance];
