@@ -381,6 +381,13 @@ void HarmonicNotchFilter<T>::update(uint8_t num_centers, const float center_freq
         expand_filter_count(total_notches);
     }
 
+    // filters beyond the enabled ones are not run by apply(), so they keep the state
+    // and center frequency of the last time they ran. Mark them to restart from the
+    // next sample, otherwise one that is enabled again rings from its stale state
+    for (uint16_t i = _num_enabled_filters; i < _num_filters; i++) {
+        _filters[i].reset();
+    }
+
     _num_enabled_filters = 0;
 
     // update all of the filters using the new center frequencies and existing A & Q
