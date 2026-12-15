@@ -8591,6 +8591,98 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             "FFT_ENABLE": 0,
         })
 
+    def GyroFFTPerAxis(self):
+        """Give the roll and the pitch gyro notches on their own FFT peaks."""
+        roll_hz = 180
+        pitch_hz = 260
+        self.set_parameters({
+            "AHRS_EKF_TYPE": 10,
+            "EK2_ENABLE": 0,
+            "EK3_ENABLE": 0,
+            "INS_LOG_BAT_MASK": 3,
+            "INS_LOG_BAT_OPT": 2,  # post-filter
+            "INS_GYRO_FILTER": 300,
+            "INS_FAST_SAMPLE": 0,
+            "LOG_BITMASK": 958,
+            "LOG_DISARMED": 0,
+            "SIM_DRIFT_SPEED": 0,
+            "SIM_DRIFT_TIME": 0,
+            "SIM_GYR1_RND": 20,
+            # a noise peak at a different frequency on roll and on pitch
+            "SIM_VIB_FREQ_X": roll_hz,
+            "SIM_VIB_FREQ_Y": pitch_hz,
+            "FFT_ENABLE": 1,
+            "FFT_MINHZ": 100,
+            "FFT_MAXHZ": 400,
+            "FFT_SNR_REF": 10,
+            "FFT_WINDOW_SIZE": 128,
+            "FFT_WINDOW_OLAP": 0.75,
+            "FFT_SAMPLE_MODE": 0,
+            "FFT_OPTIONS": 1,  # sample after the other filters
+            "INS_HNTCH_ENABLE": 1,
+            "INS_HNTCH_MODE": 4,
+            "INS_HNTCH_REF": 1.0,
+            "INS_HNTCH_FREQ": 100,
+            "INS_HNTCH_BW": 40,
+            "INS_HNTCH_ATT": 40,
+            "INS_HNTCH_HMNCS": 1,
+        })
+
+        def hover_and_measure(notch_options):
+            """hover and return the noise left on roll and pitch at their peaks
+            and the notch frequencies that were logged"""
+            self.set_parameter("INS_HNTCH_OPTS", notch_options)
+            self.reboot_sitl()
+            self.takeoff(10, mode="ALT_HOLD")
+            tstart, tend, hover_throttle = self.hover_for_interval(15)
+            self.do_RTL()
+
+            psd = self.mavfft_fttd(1, 0, tstart * 1.0e6, tend * 1.0e6)
+            freq = numpy.array(psd["F"])
+            roll_db = numpy.amax(numpy.array(psd["X"])[(freq > roll_hz - 10) & (freq < roll_hz + 10)])
+            pitch_db = numpy.amax(numpy.array(psd["Y"])[(freq > pitch_hz - 10) & (freq < pitch_hz + 10)])
+
+            notch_freqs = []
+            dfreader = self.dfreader_for_current_onboard_log()
+            while True:
+                m = dfreader.recv_match(type='FTN')
+                if m is None:
+                    break
+                if m.I == 0 and tstart * 1.0e6 < m.TimeUS < tend * 1.0e6:
+                    notch_freqs.append((m.NDn, m.NF1, m.NF2, m.NF4, m.NF5, m.NF7))
+            self.progress("options %u: roll %.1fdB at %uHz, pitch %.1fdB at %uHz, %u notch records" %
+                          (notch_options, roll_db, roll_hz, pitch_db, pitch_hz, len(notch_freqs)))
+            return roll_db, pitch_db, notch_freqs
+
+        # multi-source notches shared by the axes: the two peaks have the same rank,
+        # so both axes get one notch between the two frequencies
+        self.start_subtest("Hover with the FFT notches shared by roll and pitch")
+        shared_roll_db, shared_pitch_db, _ = hover_and_measure(2)
+
+        self.start_subtest("Hover with FFT notches per axis")
+        roll_db, pitch_db, notch_freqs = hover_and_measure(2 | 128)
+
+        if len(notch_freqs) < 50:
+            raise NotAchievedException("Expected per-axis notch frequencies in the log, got %u records" % len(notch_freqs))
+        ndn = numpy.median([f[0] for f in notch_freqs])
+        roll_notch = numpy.median([f[1] for f in notch_freqs])
+        pitch_notch = numpy.median([f[3] for f in notch_freqs])
+        self.progress("Per axis: roll notch %.1fHz, pitch notch %.1fHz" % (roll_notch, pitch_notch))
+        if ndn != 9:
+            raise NotAchievedException("Expected 9 logged notch frequencies, got %u" % ndn)
+        if abs(roll_notch - roll_hz) > 5 or abs(pitch_notch - pitch_hz) > 5:
+            raise NotAchievedException("Notches at %.1fHz and %.1fHz, wanted %uHz and %uHz" %
+                                       (roll_notch, pitch_notch, roll_hz, pitch_hz))
+        # neither axis has a second peak
+        if numpy.median([f[2] for f in notch_freqs]) != 0 or numpy.median([f[4] for f in notch_freqs]) != 0:
+            raise NotAchievedException("Did not expect a second notch on roll or pitch")
+
+        # each axis must be rid of most of its own peak
+        if roll_db > shared_roll_db - 15 or pitch_db > shared_pitch_db - 15:
+            raise NotAchievedException(
+                "Per-axis notches left %.1fdB on roll and %.1fdB on pitch, shared notches %.1fdB and %.1fdB" %
+                (roll_db, pitch_db, shared_roll_db, shared_pitch_db))
+
     def GyroFFTMotorNoiseCheck(self):
         """Use FFT to detect post-filter motor noise."""
         # basic gyro sample rate test
@@ -17060,6 +17152,7 @@ return update, 1000
             Test(self.GyroFFTContinuousAveraging, attempts=4, speedup=8),
             self.WPYawBehaviour1RTL,
             self.GyroFFTPostFilter,
+            Test(self.GyroFFTPerAxis, speedup=8),
             self.GyroFFTMotorNoiseCheck,
             self.CompassReordering,
             self.SixCompassCalibrationAndReordering,
