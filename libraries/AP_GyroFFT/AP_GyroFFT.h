@@ -91,6 +91,8 @@ public:
     float get_weighted_noise_center_freq_hz() const;
     // all detected peak frequencies weighted by energy
     uint8_t get_weighted_noise_center_frequencies_hz(uint8_t num_freqs, float* freqs) const;
+    // detected peak frequencies for a notch on one gyro axis
+    uint8_t get_axis_noise_center_frequencies_hz(uint8_t axis, uint8_t num_freqs, float* freqs) const;
     // detected peak frequency
     const Vector3f& get_raw_noise_center_freq_hz() const { return _global_state._center_freq_hz; }
     // match between first and second harmonics

@@ -932,6 +932,26 @@ uint8_t AP_GyroFFT::get_weighted_noise_center_frequencies_hz(uint8_t num_freqs, 
     return tracked_peaks;
 }
 
+// return the center frequencies for a notch on one gyro axis
+// roll and pitch use the peaks detected on that axis, without weighting them with the other axis
+// called from the thread that updates the notches
+uint8_t AP_GyroFFT::get_axis_noise_center_frequencies_hz(uint8_t axis, uint8_t num_freqs, float* freqs) const
+{
+    // an axis without a peak has nothing to filter when sampling after the other filters. When
+    // sampling before them it falls back to the combined frequencies to keep the motor noise covered
+    if (analysis_enabled() && axis < 2 && (_health[axis] > 0 || using_post_filter_samples())) {
+        const uint8_t tracked_peaks = MIN(_health[axis], num_freqs);
+        for (uint8_t i = 0; i < tracked_peaks; i++) {
+            freqs[i] = get_noise_center_freq_hz(FrequencyPeak(i))[axis];
+        }
+        return tracked_peaks;
+    }
+
+    // the combined frequencies only use roll and pitch, as yaw generally has a lot of lower
+    // frequency noise. Use them for yaw as well
+    return get_weighted_noise_center_frequencies_hz(num_freqs, freqs);
+}
+
 // return noise energy at the requested frequency
 float AP_GyroFFT::has_noise_at_frequency_hz(float freq) const
 {
