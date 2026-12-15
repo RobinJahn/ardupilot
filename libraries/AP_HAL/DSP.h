@@ -112,7 +112,7 @@ protected:
     // calculate the final average output
     void update_average_from_sliding_window(FFTWindowState* fft);
     // calculate a single frequency
-    uint16_t calc_frequency(FFTWindowState* fft, uint16_t start_bin, uint16_t peak_bin, uint16_t end_bin);
+    float calc_frequency(FFTWindowState* fft, uint16_t start_bin, uint16_t peak_bin, uint16_t end_bin);
     // find the maximum value in an vector of floats
     virtual void vector_max_float(const float* vin, uint16_t len, float* max_value, uint16_t* max_index) const = 0;
     // find the mean value in an vector of floats
@@ -128,9 +128,8 @@ protected:
     void derivative(const float* input, float* output, uint16_t n) const;
     void fastsmooth(float* input, uint16_t n, uint16_t smoothwidth) const;
 
-    // Quinn's frequency interpolator
-    float calculate_quinns_second_estimator(const FFTWindowState* fft, const float* complex_fft, uint16_t k) const;
-    float tau(const float x) const;
+    // frequency interpolator for Hann windowed data
+    float calculate_hann_estimator(const FFTWindowState* fft, const float* power_fft, uint16_t k_max) const;
     // Jain's estimator
     float calculate_jains_estimator(const FFTWindowState* fft, const float* real_fft, uint16_t k_max);
     // init averaging FFT data

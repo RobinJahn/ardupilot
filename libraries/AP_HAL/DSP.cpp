@@ -28,8 +28,6 @@ using namespace AP_HAL;
 
 extern const AP_HAL::HAL &hal;
 
-#define SQRT_2_3 0.816496580927726f
-#define SQRT_6   2.449489742783178f
 
 DSP::FFTWindowState::FFTWindowState(uint16_t window_size, uint16_t sample_rate, uint8_t sliding_window_size) :
     _bin_resolution((float)sample_rate / (float)window_size),
@@ -213,63 +211,47 @@ void DSP::update_average_from_sliding_window(FFTWindowState* fft)
 }
 
 // calculate a single frequency
-uint16_t DSP::calc_frequency(FFTWindowState* fft, uint16_t start_bin, uint16_t peak_bin, uint16_t end_bin)
+float DSP::calc_frequency(FFTWindowState* fft, uint16_t start_bin, uint16_t peak_bin, uint16_t end_bin)
 {
     if (peak_bin == 0 || is_zero(fft->get_freq_bin(peak_bin))) {
         return start_bin * fft->_bin_resolution;
     }
-
     peak_bin = constrain_int16(peak_bin, start_bin, end_bin);
 
-    // It turns out that Jain is pretty good and works with only magnitudes, but Candan is significantly better
-    // if you have access to the complex values and Quinn is a little better still. Quinn is computationally
-    // more expensive, but compared to the overall FFT cost seems worth it.
+    // The samples are Hann windowed before the FFT, so interpolate with the shape of the Hann
+    // window. Jain, Candan and Quinn are derived for data without a window and are off by up
+    // to a fifth of a bin on windowed data. The averaged data still uses Jain.
     if (fft->_sliding_window != nullptr) {
         return (peak_bin + calculate_jains_estimator(fft, fft->_avg_freq_bins, peak_bin)) * fft->_bin_resolution;
     } else {
-        return (peak_bin + calculate_quinns_second_estimator(fft, fft->_rfft_data, peak_bin)) * fft->_bin_resolution;
+        return (peak_bin + calculate_hann_estimator(fft, fft->_freq_bins, peak_bin)) * fft->_bin_resolution;
     }
 }
 
-// Interpolate center frequency using https://dspguru.com/dsp/howtos/how-to-interpolate-fft-peak/
-float DSP::calculate_quinns_second_estimator(const FFTWindowState* fft, const float* complex_fft, uint16_t k_max) const
+// Interpolate the center frequency of a peak from the power in the peak bin and in the larger
+// of its two neighbours. With a Hann window a tone that is d bins above bin k gives
+// |X[k+1]| / |X[k]| = (1 + d) / (2 - d), so d = (2a - 1) / (a + 1) where a is that ratio.
+// See Grandke, "Interpolation algorithms for discrete Fourier transforms of weighted signals"
+float DSP::calculate_hann_estimator(const FFTWindowState* fft, const float* power_fft, uint16_t k_max) const
 {
-    if (k_max <= 1 || k_max >= fft->_bin_count) {
+    if (k_max <= 1 || k_max + 1 >= fft->_bin_count) {
         return 0.0f;
     }
 
-    const uint16_t k_m1 = (k_max - 1) * 2;
-    const uint16_t k_p1 = (k_max + 1) * 2;
-    const uint16_t k = k_max * 2;
+    const float power_m1 = power_fft[k_max - 1];
+    const float power = power_fft[k_max];
+    const float power_p1 = power_fft[k_max + 1];
 
-    const float divider = complex_fft[k] * complex_fft[k] + complex_fft[k+1] * complex_fft[k+1];
-    const float ap = (complex_fft[k_p1] * complex_fft[k] + complex_fft[k_p1 + 1] * complex_fft[k+1]) / divider;
-    const float am = (complex_fft[k_m1] * complex_fft[k] + complex_fft[k_m1 + 1] * complex_fft[k + 1]) / divider;
-
-    // sanity check
-    if (fabsf(1.0f - ap) < 0.01f || fabsf(1.0f - am) < 0.01f) {
+    if (!is_positive(power)) {
         return 0.0f;
     }
 
-    const float dp = -ap / (1.0f - ap);
-    const float dm = am / (1.0f - am);
+    // the bins hold power, the ratio is of magnitudes
+    const float a = sqrtf(MAX(power_m1, power_p1) / power);
+    // 0 <= d <= 0.5 which is the fraction of the sample spacing towards the larger neighbour
+    const float d = constrain_float((2.0f * a - 1.0f) / (a + 1.0f), 0.0f, 0.5f);
 
-    float d = (dp + dm) * 0.5f + tau(dp * dp) - tau(dm * dm);
-
-    // -0.5 < d < 0.5 which is the fraction of the sample spacing about the center element
-    return constrain_float(d, -0.5f, 0.5f);
-}
-
-static const float TAU_FACTOR = SQRT_6 / 24.0f;
-
-// Helper function used for Quinn's frequency estimation
-float DSP::tau(const float x) const
-{
-    float p1 = logf(3.0f * sq(x) + 6.0f * x + 1.0f);
-    float part1 = x + 1.0f - SQRT_2_3;
-    float part2 = x + 1.0f + SQRT_2_3;
-    float p2 = logf(part1 / part2);
-    return (0.25f * p1 - TAU_FACTOR * p2);
+    return power_p1 >= power_m1 ? d : -d;
 }
 
 // from https://dspguru.com/dsp/howtos/how-to-interpolate-fft-peak/
