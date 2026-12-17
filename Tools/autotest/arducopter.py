@@ -8683,6 +8683,158 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 "Per-axis notches left %.1fdB on roll and %.1fdB on pitch, shared notches %.1fdB and %.1fdB" %
                 (roll_db, pitch_db, shared_roll_db, shared_pitch_db))
 
+    def GyroFFTFixedPeaks(self):
+        """Follow noise peaks that come and go at fixed frequencies with the FFT."""
+        min_hz = 110
+        roll_hz = 180
+        pitch_hz = (300, 220)
+        self.set_parameters({
+            "AHRS_EKF_TYPE": 10,
+            "EK2_ENABLE": 0,
+            "EK3_ENABLE": 0,
+            "INS_GYRO_FILTER": 300,
+            "INS_FAST_SAMPLE": 0,
+            "INS_RAW_LOG_OPT": 9,  # primary gyro before and after the filters
+            "LOG_BITMASK": 958 | (1 << 21),  # notch frequencies at the loop rate
+            "LOG_DISARMED": 0,
+            "LOG_FILE_RATEMAX": 0,
+            "SIM_DRIFT_SPEED": 0,
+            "SIM_DRIFT_TIME": 0,
+            # a peak on yaw keeps the simulated peaks running while roll and pitch have none
+            "SIM_VIB_FREQ_Z": 350,
+            "FFT_ENABLE": 1,
+            "FFT_MINHZ": min_hz,
+            "FFT_MAXHZ": 420,
+            "FFT_SNR_REF": 10,
+            "FFT_WINDOW_SIZE": 64,
+            "FFT_WINDOW_OLAP": 0.75,
+            "FFT_SAMPLE_MODE": 0,
+            "INS_HNTCH_ENABLE": 1,
+            "INS_HNTCH_MODE": 4,
+            "INS_HNTCH_REF": 1.0,
+            "INS_HNTCH_FREQ": min_hz,
+            "INS_HNTCH_BW": 36,
+            "INS_HNTCH_ATT": 40,
+            "INS_HNTCH_HMNCS": 1,
+            "INS_HNTCH_OPTS": 2 | 128,  # notches per axis
+        })
+
+        def band_amplitude(t, gyro, tstart, tend, freqs_hz):
+            """amplitude of a gyro signal in deg/s within 12Hz of the given frequencies, over an interval"""
+            seg = numpy.degrees(gyro[(t >= tstart) & (t <= tend)])
+            rate_hz = (len(t) - 1) / (t[-1] - t[0])
+            n = 256
+            window = numpy.hanning(n)
+            freq = numpy.fft.rfftfreq(n, 1.0 / rate_hz)
+            band = numpy.zeros(len(freq), dtype=bool)
+            for f in freqs_hz:
+                band |= numpy.abs(freq - f) <= 12
+            power = []
+            for i in range(0, len(seg) - n, n // 4):
+                spectrum = numpy.fft.rfft((seg[i:i + n] - numpy.mean(seg[i:i + n])) * window) * 2 / numpy.sum(window)
+                power.append(numpy.sum(numpy.abs(spectrum[band]) ** 2))
+            return math.sqrt(numpy.mean(power))
+
+        def fly_and_measure(fft_options):
+            """fly with peaks that come and go and return what is left of them after the filters,
+            how long the notches took to get to them and the notch frequencies that were logged"""
+            self.set_parameters({
+                "FFT_OPTIONS": fft_options,
+                "SIM_GYR1_RND": 5,
+                "SIM_VIB_FREQ_X": 0,
+                "SIM_VIB_FREQ_Y": 0,
+            })
+            self.reboot_sitl()
+            self.takeoff(10, mode="ALT_HOLD")
+            self.delay_sim_time(3)
+            tstart = self.get_sim_time()
+            for i in range(15):
+                # a peak on roll that comes and goes, one on pitch that changes its frequency
+                self.set_parameters({"SIM_VIB_FREQ_X": roll_hz, "SIM_VIB_FREQ_Y": pitch_hz[0]})
+                self.delay_sim_time(0.5)
+                self.set_parameters({"SIM_VIB_FREQ_X": 0, "SIM_VIB_FREQ_Y": pitch_hz[1]})
+                self.delay_sim_time(0.5)
+            tend = self.get_sim_time()
+            # no peak at all for longer than 256 FFT frames
+            self.set_parameter("SIM_GYR1_RND", 0)
+            self.delay_sim_time(1.5)
+            tquiet = self.get_sim_time()
+            self.delay_sim_time(7)
+            tquiet_end = self.get_sim_time()
+            self.do_RTL()
+            self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
+
+            gyro = {0: [], 2: []}
+            notch = []
+            changes = {"SIM_VIB_FREQ_X": [], "SIM_VIB_FREQ_Y": []}
+            dfreader = self.dfreader_for_current_onboard_log()
+            while True:
+                m = dfreader.recv_match(type=['GYR', 'FTN', 'PARM'])
+                if m is None:
+                    break
+                t = m.TimeUS * 1.0e-6
+                if m.get_type() == 'GYR':
+                    if m.I in gyro:
+                        gyro[m.I].append((m.SampleUS * 1.0e-6, m.GyrX, m.GyrY))
+                elif m.get_type() == 'FTN':
+                    if m.I == 0:
+                        notch.append((t, m.NF1, m.NF2, m.NF3, m.NF4, m.NF5, m.NF6, m.NF7, m.NF8, m.NF9))
+                elif m.Name in changes and tstart <= t <= tend:
+                    # a parameter can be logged more than once for one change
+                    if len(changes[m.Name]) == 0 or changes[m.Name][-1][1] != m.Value:
+                        changes[m.Name].append((t, m.Value))
+            before = numpy.array(gyro[0])
+            after = numpy.array(gyro[2])
+            notch = numpy.array(notch)
+
+            # what is left of the peaks after the filters
+            left = []
+            for column, freqs_hz in (1, [roll_hz]), (2, pitch_hz):
+                left.append(band_amplitude(after[:, 0], after[:, column], tstart, tend, freqs_hz) /
+                            band_amplitude(before[:, 0], before[:, column], tstart, tend, freqs_hz))
+
+            # time from the start of a peak to a notch frequency of that axis within one FFT bin of it
+            delays = []
+            for name, first in ("SIM_VIB_FREQ_X", 1), ("SIM_VIB_FREQ_Y", 4):
+                for t, freq_hz in changes[name]:
+                    if freq_hz <= 0:
+                        continue
+                    rows = notch[(notch[:, 0] >= t) & (notch[:, 0] < t + 0.45)]
+                    on_peak = numpy.any(numpy.abs(rows[:, first:first + 3] - freq_hz) < 15, axis=1)
+                    delays.append(rows[on_peak][0, 0] - t if numpy.any(on_peak) else 0.45)
+
+            flying = notch[(notch[:, 0] >= tstart) & (notch[:, 0] <= tend)][:, 1:7]
+            at_minimum = numpy.sum((flying > 0) & (flying < min_hz + 5))
+            quiet = numpy.sum(notch[(notch[:, 0] >= tquiet) & (notch[:, 0] <= tquiet_end)][:, 1:] > 0)
+            self.progress("FFT options %u: %.2f of the roll peak and %.2f of the pitch peaks left, notch on a peak after "
+                          "%.0fms (median of %u), %u notch frequencies at the minimum, %u while there is no peak" %
+                          (fft_options, left[0], left[1], numpy.median(delays) * 1000, len(delays), at_minimum, quiet))
+            return left, delays, at_minimum, quiet
+
+        self.start_subtest("Peaks that come and go with the tracking for motor noise")
+        left, delays, at_minimum, quiet = fly_and_measure(1)
+        if quiet > 0:
+            raise NotAchievedException("Did not expect a notch frequency without a noise peak, got %u" % quiet)
+
+        self.start_subtest("Peaks that come and go with the tracking for fixed peaks")
+        fixed_left, fixed_delays, fixed_at_minimum, quiet = fly_and_measure(1 | 4)
+        if quiet > 0:
+            raise NotAchievedException("Did not expect a notch frequency without a noise peak, got %u" % quiet)
+        if fixed_at_minimum > 0:
+            raise NotAchievedException("Did not expect a notch at the minimum frequency, got %u" % fixed_at_minimum)
+        # a new peak is in the notch frequencies when it fills half of the FFT window, that is
+        # two frames of 16ms after it starts
+        if len(fixed_delays) < 40 or numpy.median(fixed_delays) > 0.06 or numpy.percentile(fixed_delays, 90) > 0.1:
+            raise NotAchievedException("Notches took %.0fms (median) and %.0fms (90%%) to get to %u peaks" %
+                                       (numpy.median(fixed_delays) * 1000, numpy.percentile(fixed_delays, 90) * 1000,
+                                        len(fixed_delays)))
+        if numpy.median(fixed_delays) > numpy.median(delays) * 0.5:
+            raise NotAchievedException("Notches took %.0fms to get to a peak, %.0fms with the tracking for motor noise" %
+                                       (numpy.median(fixed_delays) * 1000, numpy.median(delays) * 1000))
+        if fixed_left[0] > left[0] * 0.7 or fixed_left[1] > left[1] * 0.7:
+            raise NotAchievedException("%.2f and %.2f of the peaks left, %.2f and %.2f with the tracking for motor noise" %
+                                       (fixed_left[0], fixed_left[1], left[0], left[1]))
+
     def GyroFFTMotorNoiseCheck(self):
         """Use FFT to detect post-filter motor noise."""
         # basic gyro sample rate test
@@ -17153,6 +17305,7 @@ return update, 1000
             self.WPYawBehaviour1RTL,
             self.GyroFFTPostFilter,
             Test(self.GyroFFTPerAxis, speedup=8),
+            Test(self.GyroFFTFixedPeaks, speedup=3),
             self.GyroFFTMotorNoiseCheck,
             self.CompassReordering,
             self.SixCompassCalibrationAndReordering,
