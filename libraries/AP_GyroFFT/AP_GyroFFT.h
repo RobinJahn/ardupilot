@@ -40,7 +40,8 @@ public:
 
     enum class Options : uint32_t {
         FFTPostFilter = 1 << 0,
-        ESCNoiseCheck = 1 << 1
+        ESCNoiseCheck = 1 << 1,
+        TrackFixedPeaks = 1 << 2,
     };
 
     AP_GyroFFT();
@@ -141,6 +142,8 @@ private:
         float _attenuation_cutoff;
         // SNR Threshold
         float _snr_threshold_db;
+        // track peaks that come and go at fixed frequencies
+        bool _track_fixed_peaks;
     } _config;
 
     // smoothing filter that first takes the median from a sliding window and then
@@ -150,6 +153,8 @@ private:
         MedianLowPassFilter3dFloat() { }
 
         float apply(uint8_t axis, float sample);
+        // restart the filter at a value
+        void reset(uint8_t axis, float value);
         float get(uint8_t axis) const { return _lowpass_filter[axis].get(); }
 
         void set_cutoff_frequency(float sample_freq, float cutoff_freq) {
@@ -185,6 +190,11 @@ private:
     // thread-local mutators of filtered state
     float update_tl_noise_center_freq_hz(FrequencyPeak peak, uint8_t axis, float value) {
         return (_thread_state._center_freq_hz_filtered[peak][axis] = _center_freq_filter[peak].apply(axis, value));
+    }
+    // restart the filter of a peak frequency at a value
+    void reset_tl_noise_center_freq_hz(FrequencyPeak peak, uint8_t axis, float value) {
+        _center_freq_filter[peak].reset(axis, value);
+        _thread_state._center_freq_hz_filtered[peak][axis] = value;
     }
     float update_tl_center_freq_energy(FrequencyPeak peak, uint8_t axis, float value) {
         return (_thread_state._center_freq_energy_filtered[peak][axis] = _center_freq_energy_filter[peak].apply(axis, value));
@@ -323,6 +333,8 @@ private:
     uint16_t _fft_sampling_rate_hz;
     // number of cycles without a detected signal
     uint8_t _missed_cycles[XYZ_AXIS_COUNT][FrequencyPeak::MAX_TRACKED_PEAKS];
+    // bitmask of the tracked peaks that hold the frequency of a signal, cleared when the peak is lost
+    uint8_t _acquired_peaks[XYZ_AXIS_COUNT];
     // number of cycles where peaks have swapped places
     uint8_t _distorted_cycles[XYZ_AXIS_COUNT];
     // whether the analyzer initialized correctly

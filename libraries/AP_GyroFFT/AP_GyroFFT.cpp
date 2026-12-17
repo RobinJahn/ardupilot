@@ -57,6 +57,11 @@ extern const AP_HAL::HAL& hal;
 #define FFT_HARMONIC_FIT_MULT       50.0f
 #define FFT_HARMONIC_FIT_TRACK_ROLL    4
 #define FFT_HARMONIC_FIT_TRACK_PITCH   5
+// distance in FFT bins beyond which a signal is another peak and not the tracked peak that has moved.
+// The peak of one signal moves by less than a bin from one frame to the next, two peaks are at least a bin apart
+#ifndef FFT_FIXED_PEAK_JUMP_BINS
+#define FFT_FIXED_PEAK_JUMP_BINS    1.6f
+#endif
 
 // table of user settable parameters
 const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
@@ -169,8 +174,8 @@ const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
 
     // @Param: OPTIONS
     // @DisplayName: FFT options
-    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference
-    // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise
+    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A signal that is new, or far from the frequency of the peak, is followed at once instead of being smoothed. A signal in the first frequency bin of the range or above the range is ignored
+    // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise,2:Track fixed peaks
     // @User: Advanced
     // @RebootRequired: True
     AP_GROUPINFO("OPTIONS", 15, AP_GyroFFT, _options, 0),
@@ -563,6 +568,7 @@ void AP_GyroFFT::update_parameters(bool force)
     // don't allow MAXHZ to go to Nyquist
     _fft_max_hz.set(MIN(_fft_max_hz, _fft_sampling_rate_hz * 0.48));
     _config._snr_threshold_db = _snr_threshold_db;
+    _config._track_fixed_peaks = (_options & uint32_t(Options::TrackFixedPeaks)) != 0;
     _config._fft_min_hz = _fft_min_hz;
     _config._fft_max_hz = _fft_max_hz;
     // determine the start FFT bin for all frequency detection
@@ -862,7 +868,19 @@ float AP_GyroFFT::get_weighted_noise_center_freq_hz() const
         return _fft_min_hz;
     }
 
-    if (_health.is_zero()) {
+    const FrequencyPeak peak = get_tracked_noise_peak();
+    bool roll_healthy = _health.x > 0;
+    bool pitch_healthy = _health.y > 0;
+    bool healthy = !_health.is_zero();
+    if (_config._track_fixed_peaks) {
+        // a peak that has lost its signal keeps its frequency, so only an axis on which this peak is
+        // healthy can be used
+        roll_healthy = _harmonic_peak != FFT_HARMONIC_FIT_TRACK_PITCH && (_healthy_peaks.x & (1U << peak)) != 0;
+        pitch_healthy = _harmonic_peak != FFT_HARMONIC_FIT_TRACK_ROLL && (_healthy_peaks.y & (1U << peak)) != 0;
+        healthy = roll_healthy || pitch_healthy;
+    }
+
+    if (!healthy) {
 #if APM_BUILD_COPTER_OR_HELI || APM_BUILD_TYPE(APM_BUILD_ArduPlane)
         // if we are post-filter sampling then throttle estimate will be useless
         if (using_post_filter_samples()) {
@@ -874,15 +892,17 @@ float AP_GyroFFT::get_weighted_noise_center_freq_hz() const
             return constrain_float(_fft_min_hz * MAX(1.0f, sqrtf(motors->get_throttle_out() / _throttle_ref)), _fft_min_hz, _fft_max_hz);
         }
 #endif
+        if (_config._track_fixed_peaks) {
+            return _fft_min_hz;
+        }
     }
 
-    const FrequencyPeak peak = get_tracked_noise_peak();
     // pitch was good or required, roll was not, use pitch only
-    if (!_health.x || _harmonic_peak == FFT_HARMONIC_FIT_TRACK_PITCH) {
+    if (!roll_healthy || _harmonic_peak == FFT_HARMONIC_FIT_TRACK_PITCH) {
         return get_noise_center_freq_hz(peak).y;    // Y-axis
     }
     // roll was good or required, pitch was not, use roll only
-    if (!_health.y || _harmonic_peak == FFT_HARMONIC_FIT_TRACK_ROLL) {
+    if (!pitch_healthy || _harmonic_peak == FFT_HARMONIC_FIT_TRACK_ROLL) {
         return get_noise_center_freq_hz(peak).x;    // X-axis
     }
 
@@ -911,6 +931,25 @@ uint8_t AP_GyroFFT::get_weighted_noise_center_frequencies_hz(uint8_t num_freqs, 
             return 1;
         }
 #endif
+    }
+
+    if (_config._track_fixed_peaks) {
+        // a peak that has lost its signal keeps its frequency, so use the peaks that are healthy, which
+        // need not be the first ones. One that is healthy on roll and on pitch is weighted as below
+        const uint8_t roll_peaks = _harmonic_peak == FFT_HARMONIC_FIT_TRACK_PITCH ? 0 : _healthy_peaks.x;
+        const uint8_t pitch_peaks = _harmonic_peak == FFT_HARMONIC_FIT_TRACK_ROLL ? 0 : _healthy_peaks.y;
+        uint8_t tracked_peaks = 0;
+        for (uint8_t i = 0; i < FrequencyPeak::MAX_TRACKED_PEAKS && tracked_peaks < num_freqs; i++) {
+            const uint8_t peak = 1U << i;
+            if (roll_peaks & pitch_peaks & peak) {
+                freqs[tracked_peaks++] = get_weighted_freq_hz(FrequencyPeak(i));
+            } else if (roll_peaks & peak) {
+                freqs[tracked_peaks++] = get_noise_center_freq_hz(FrequencyPeak(i)).x;    // X-axis
+            } else if (pitch_peaks & peak) {
+                freqs[tracked_peaks++] = get_noise_center_freq_hz(FrequencyPeak(i)).y;    // Y-axis
+            }
+        }
+        return tracked_peaks;
     }
 
     // pitch was good or required, roll was not, use pitch only
@@ -945,6 +984,18 @@ uint8_t AP_GyroFFT::get_axis_noise_center_frequencies_hz(uint8_t axis, uint8_t n
     // an axis without a peak has nothing to filter when sampling after the other filters. When
     // sampling before them it falls back to the combined frequencies to keep the motor noise covered
     if (analysis_enabled() && axis < 2 && (_health[axis] > 0 || using_post_filter_samples())) {
+        if (_config._track_fixed_peaks) {
+            // a peak that has lost its signal keeps its frequency, so use the peaks that are healthy,
+            // which need not be the first ones
+            const uint8_t healthy_peaks = _healthy_peaks[axis];
+            uint8_t tracked_peaks = 0;
+            for (uint8_t i = 0; i < FrequencyPeak::MAX_TRACKED_PEAKS && tracked_peaks < num_freqs; i++) {
+                if (healthy_peaks & (1U << i)) {
+                    freqs[tracked_peaks++] = get_noise_center_freq_hz(FrequencyPeak(i))[axis];
+                }
+            }
+            return tracked_peaks;
+        }
         const uint8_t tracked_peaks = MIN(_health[axis], num_freqs);
         for (uint8_t i = 0; i < tracked_peaks; i++) {
             freqs[i] = get_noise_center_freq_hz(FrequencyPeak(i))[axis];
@@ -973,6 +1024,10 @@ float AP_GyroFFT::has_noise_at_frequency_hz(float freq) const
 
         for (uint8_t j = 0; j < XYZ_AXIS_COUNT; j++) {
             if (!_rpy_health[j]) {
+                continue;
+            }
+            // a peak that has lost its signal keeps its frequency
+            if (_config._track_fixed_peaks && !(_healthy_peaks[j] & (1U << i))) {
                 continue;
             }
 
@@ -1135,14 +1190,24 @@ void AP_GyroFFT::calculate_noise(bool calibrating, const EngineConfig& config)
     _thread_state._healthy_peaks[_update_axis] = healthy_peaks;
     FrequencyPeak tracked_peak = FrequencyPeak::CENTER;
 
+    // the healthy peaks are the first ones, unless fixed peaks are tracked. Then they can be any, and
+    // one that is not healthy keeps the frequency it had
+    bool lower_healthy = num_peaks > 1;
+    bool upper_healthy = num_peaks > 2;
+    if (config._track_fixed_peaks) {
+        const bool center_healthy = (healthy_peaks & (1U << FrequencyPeak::CENTER)) != 0;
+        lower_healthy = center_healthy && (healthy_peaks & (1U << FrequencyPeak::LOWER_SHOULDER)) != 0;
+        upper_healthy = center_healthy && (healthy_peaks & (1U << FrequencyPeak::UPPER_SHOULDER)) != 0;
+    }
+
     // record the tracked peak for harmonic fit, but only if we have more than one noise peak
     // this checks filtered energies and so can allow energies to be closer together
-    if (num_peaks > 1 && _tracked_peaks > 1 && !is_zero(get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis))) {
-        if (get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis) > get_tl_noise_center_freq_hz(FrequencyPeak::LOWER_SHOULDER, _update_axis)
+    if ((lower_healthy || upper_healthy) && _tracked_peaks > 1 && !is_zero(get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis))) {
+        if (lower_healthy && get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis) > get_tl_noise_center_freq_hz(FrequencyPeak::LOWER_SHOULDER, _update_axis)
             // ignore the fit if there is too big a discrepancy between the energies
             && get_tl_center_freq_energy(FrequencyPeak::CENTER, _update_axis) < get_tl_center_freq_energy(FrequencyPeak::LOWER_SHOULDER, _update_axis) * FFT_HARMONIC_FIT_MULT) {
             tracked_peak = FrequencyPeak::LOWER_SHOULDER;
-        } else if (num_peaks > 2 && get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis) > get_tl_noise_center_freq_hz(FrequencyPeak::UPPER_SHOULDER, _update_axis)
+        } else if (upper_healthy && get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis) > get_tl_noise_center_freq_hz(FrequencyPeak::UPPER_SHOULDER, _update_axis)
             // ignore the fit if there is too big a discrepancy between the energies
             && get_tl_center_freq_energy(FrequencyPeak::CENTER, _update_axis) < get_tl_center_freq_energy(FrequencyPeak::UPPER_SHOULDER, _update_axis) * FFT_HARMONIC_FIT_MULT) {
             tracked_peak = FrequencyPeak::UPPER_SHOULDER;
@@ -1280,7 +1345,10 @@ bool AP_GyroFFT::calculate_filtered_noise(FrequencyPeak target_peak, FrequencyPe
         }
         update_tl_center_freq_energy(target_peak, _update_axis, 0.0f);
         update_tl_noise_center_bandwidth_hz(target_peak, _update_axis, _bandwidth_hover_hz);
-        update_tl_noise_center_freq_hz(target_peak, _update_axis, config._fft_min_hz);
+        if (!config._track_fixed_peaks) {
+            update_tl_noise_center_freq_hz(target_peak, _update_axis, config._fft_min_hz);
+        }
+        _acquired_peaks[_update_axis] &= ~(1U << target_peak);
         return false;
     }
 
@@ -1292,8 +1360,19 @@ bool AP_GyroFFT::calculate_filtered_noise(FrequencyPeak target_peak, FrequencyPe
         // total peak energy requires an integration, as an approximation use amplitude * noise width * 5/6
         update_tl_center_freq_energy(target_peak, _update_axis, _state->get_freq_bin(nb) * peak_data->_noise_width_hz * 0.8333f);
         update_tl_noise_center_bandwidth_hz(target_peak, _update_axis, peak_data->_noise_width_hz);
-        update_tl_noise_center_freq_hz(target_peak, _update_axis, freqs.get_weighted_frequency(FrequencyPeak(source_peak)));
+        const float freq_hz = freqs.get_weighted_frequency(FrequencyPeak(source_peak));
+        // a signal at a fixed frequency that is new to this peak, or further from it than one signal moves
+        // between two frames, is another signal. Start at its frequency, smoothing would sweep the peak
+        // through the frequencies in between
+        if (config._track_fixed_peaks &&
+            (!(_acquired_peaks[_update_axis] & (1U << target_peak)) ||
+             fabsf(freq_hz - get_tl_noise_center_freq_hz(target_peak, _update_axis)) > FFT_FIXED_PEAK_JUMP_BINS * _state->_bin_resolution)) {
+            reset_tl_noise_center_freq_hz(target_peak, _update_axis, freq_hz);
+        } else {
+            update_tl_noise_center_freq_hz(target_peak, _update_axis, freq_hz);
+        }
         _missed_cycles[_update_axis][target_peak] = 0;
+        _acquired_peaks[_update_axis] |= 1U << target_peak;
         return true;
     }
 
@@ -1307,7 +1386,12 @@ bool AP_GyroFFT::calculate_filtered_noise(FrequencyPeak target_peak, FrequencyPe
     // we failed to find a signal for more than FFT_MAX_MISSED_UPDATES cycles
     update_tl_center_freq_energy(target_peak, _update_axis, _state->get_freq_bin(nb) * peak_data->_noise_width_hz * 0.8333f);     // use the actual energy detected rather than 0
     update_tl_noise_center_bandwidth_hz(target_peak, _update_axis, _bandwidth_hover_hz);
-    update_tl_noise_center_freq_hz(target_peak, _update_axis, config._fft_min_hz);
+    // motor noise is expected at the minimum frequency when there is no signal. A peak at a fixed
+    // frequency keeps the frequency it had, to be there when the signal returns
+    if (!config._track_fixed_peaks) {
+        update_tl_noise_center_freq_hz(target_peak, _update_axis, config._fft_min_hz);
+    }
+    _acquired_peaks[_update_axis] &= ~(1U << target_peak);
 
     return false;
 }
@@ -1333,6 +1417,15 @@ float AP_GyroFFT::MedianLowPassFilter3dFloat::apply(uint8_t axis, float sample)
     return _lowpass_filter[axis].apply(median);
 }
 
+// restart the filter at a value
+void AP_GyroFFT::MedianLowPassFilter3dFloat::reset(uint8_t axis, float value)
+{
+    for (uint8_t i = 0; i < _median_filter[axis].get_filter_size(); i++) {
+        _median_filter[axis].apply(value);
+    }
+    _lowpass_filter[axis].reset(value);
+}
+
 // initialize a FrequencyData structure with peak frequency information for use in the swapping algorithm
 AP_GyroFFT::FrequencyData::FrequencyData(const AP_GyroFFT& gyrofft, const EngineConfig& config)
 {
@@ -1352,6 +1445,14 @@ bool AP_GyroFFT::get_weighted_frequency(FrequencyPeak peak, float& weighted_peak
     const float max_energy = MAX(1.0f, _state->get_freq_bin(bin));
     const float ref_energy = MAX(1.0f, _ref_energy[bin][_update_axis]);
     snr = 10.f * (log10f(max_energy) - log10f(ref_energy));
+
+    // The first bin of the range is where a peak that was not found points, and where a signal below the
+    // range leaks into it. A maximum in it is not found as a peak. A peak above the last bin gets the
+    // frequency of the last bin. Peaks at fixed frequencies have no use for a signal at either
+    if (config._track_fixed_peaks && (bin <= config._fft_start_bin || bin > config._fft_end_bin)) {
+        weighted_peak_freq_hz = (float)config._fft_min_hz;
+        return false;
+    }
 
     // if the bin energy is above the noise threshold then we have a signal
     if (!_thread_state._noise_needs_calibration && isfinite(_state->get_freq_bin(bin)) && snr > config._snr_threshold_db) {
