@@ -1265,7 +1265,8 @@ bool AP_GyroFFT::calculate_filtered_noise(FrequencyPeak target_peak, FrequencyPe
 {
     if (source_peak > FrequencyPeak::MAX_TRACKED_PEAKS) {
         // if we failed to find a signal, carry on using the previous readings
-        if (_missed_cycles[_update_axis][target_peak]++ < FFT_MAX_MISSED_UPDATES) {
+        if (_missed_cycles[_update_axis][target_peak] < FFT_MAX_MISSED_UPDATES) {
+            _missed_cycles[_update_axis][target_peak]++;
             return true; // the peak is synthetic
         }
         update_tl_center_freq_energy(target_peak, _update_axis, 0.0f);
@@ -1287,8 +1288,10 @@ bool AP_GyroFFT::calculate_filtered_noise(FrequencyPeak target_peak, FrequencyPe
         return true;
     }
 
-    // if we failed to find a signal, carry on using the previous readings
-    if (_missed_cycles[_update_axis][target_peak]++ < FFT_MAX_MISSED_UPDATES) {
+    // if we failed to find a signal, carry on using the previous readings. The count stops at the
+    // limit, a count that wraps makes a peak that stays lost look found again
+    if (_missed_cycles[_update_axis][target_peak] < FFT_MAX_MISSED_UPDATES) {
+        _missed_cycles[_update_axis][target_peak]++;
         return true; // the peak is synthetic
     }
 
