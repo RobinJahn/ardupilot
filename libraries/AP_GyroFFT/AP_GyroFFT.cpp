@@ -417,15 +417,20 @@ void AP_GyroFFT::update()
     _rpy_health.z = (now - _global_state._health_ms.z <= output_delay);
 
     _health = _global_state._health;
+    Vector3<uint8_t> healthy_peaks = _global_state._healthy_peaks;
     if (!_rpy_health.x) {
         _health.x = 0;
+        healthy_peaks.x = 0;
     }
     if (!_rpy_health.y) {
         _health.y = 0;
+        healthy_peaks.y = 0;
     }
     if (!_rpy_health.z) {
         _health.z = 0;
+        healthy_peaks.z = 0;
     }
+    _healthy_peaks = healthy_peaks;
 }
 
 // analyse gyro data using FFT, returns number of samples still held
@@ -1115,7 +1120,8 @@ void AP_GyroFFT::calculate_noise(bool calibrating, const EngineConfig& config)
     // calculate the SNR and center frequency energy
     float weighted_center_freq_hz = 0.0f;
 
-    uint8_t num_peaks = calculate_tracking_peaks(weighted_center_freq_hz, calibrating, config);
+    const uint8_t healthy_peaks = calculate_tracking_peaks(weighted_center_freq_hz, calibrating, config);
+    const uint8_t num_peaks = __builtin_popcount(healthy_peaks);
 
     _thread_state._center_freq_bin[_update_axis] = _state->_peak_data[_thread_state._center_peak[_update_axis]]._bin;
     _thread_state._center_freq_hz[_update_axis] = weighted_center_freq_hz;
@@ -1126,6 +1132,7 @@ void AP_GyroFFT::calculate_noise(bool calibrating, const EngineConfig& config)
         _thread_state._health_ms[_update_axis] = 0;
     }
     _thread_state._health[_update_axis] = num_peaks;
+    _thread_state._healthy_peaks[_update_axis] = healthy_peaks;
     FrequencyPeak tracked_peak = FrequencyPeak::CENTER;
 
     // record the tracked peak for harmonic fit, but only if we have more than one noise peak
@@ -1173,9 +1180,10 @@ void AP_GyroFFT::calculate_noise(bool calibrating, const EngineConfig& config)
 
 
 // calculate noise peaks based on the frequencies closest to the recent historical average, switching peaks around as necessary
+// returns a bitmask of the tracked peaks that are healthy
 uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, bool calibrating, const EngineConfig& config)
 {
-    uint8_t num_peaks = 0;
+    uint8_t healthy_peaks = 0;
     FrequencyData freqs(*this, config);
 
     // the noise peaks are returned by the HAL in decreasing order of magnitude, however each peak can temporarily
@@ -1191,30 +1199,30 @@ uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, boo
 
     // if we have had the maximum number of swapped cycles, force a full calculation
     if (calibrating || _distorted_cycles[_update_axis] == 0) {
-        num_peaks = calculate_tracking_peaks(weighted_center_freq_hz, freqs, config);
+        healthy_peaks = calculate_tracking_peaks(weighted_center_freq_hz, freqs, config);
 #if DEBUG_FFT
         printf("Skipped update, order would have been is %d/%.1f(%.1f) %d/%.1f(%.1f) %d/%.1f(%.1f) n = %d\n",
             center, _state->_peak_data[center]._freq_hz, get_tl_noise_center_freq_hz(FrequencyPeak::CENTER, _update_axis),
             lower, _state->_peak_data[lower]._freq_hz, get_tl_noise_center_freq_hz(FrequencyPeak::LOWER_SHOULDER, _update_axis),
-            upper, _state->_peak_data[upper]._freq_hz, get_tl_noise_center_freq_hz(FrequencyPeak::UPPER_SHOULDER, _update_axis), num_peaks);
+            upper, _state->_peak_data[upper]._freq_hz, get_tl_noise_center_freq_hz(FrequencyPeak::UPPER_SHOULDER, _update_axis), __builtin_popcount(healthy_peaks));
 #endif
-        return num_peaks;
+        return healthy_peaks;
     }
 
     // another peak is closer to what is currently considered the center frequency
     if (center != FrequencyPeak::CENTER || lower != FrequencyPeak::LOWER_SHOULDER || upper != FrequencyPeak::UPPER_SHOULDER) {
         if (lower != FrequencyPeak::NONE && calculate_filtered_noise(FrequencyPeak::LOWER_SHOULDER, lower, freqs, config)) {
-            num_peaks++;
+            healthy_peaks |= 1U << FrequencyPeak::LOWER_SHOULDER;
         } else {
             lower = FrequencyPeak::NONE;
         }
         if (upper != FrequencyPeak::NONE && calculate_filtered_noise(FrequencyPeak::UPPER_SHOULDER, upper, freqs, config)) {
-            num_peaks++;
+            healthy_peaks |= 1U << FrequencyPeak::UPPER_SHOULDER;
         } else {
             upper = FrequencyPeak::NONE;
         }
         if (center != FrequencyPeak::NONE && calculate_filtered_noise(FrequencyPeak::CENTER,  center, freqs, config)) {
-            num_peaks++;
+            healthy_peaks |= 1U << FrequencyPeak::CENTER;
         } else {
             center = FrequencyPeak::NONE;
         }
@@ -1227,26 +1235,27 @@ uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, boo
             || (center == FrequencyPeak::UPPER_SHOULDER && upper == FrequencyPeak::CENTER))) {
             _distorted_cycles[_update_axis]--;
         }
-        return num_peaks;
+        return healthy_peaks;
     }
 
-    num_peaks = calculate_tracking_peaks(weighted_center_freq_hz, freqs, config);
+    healthy_peaks = calculate_tracking_peaks(weighted_center_freq_hz, freqs, config);
 
-    return num_peaks;
+    return healthy_peaks;
 }
 
 // calculate the noise and whether valid for each peak
+// returns a bitmask of the tracked peaks that are healthy
 uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, const FrequencyData& freqs, const EngineConfig& config)
 {
-    uint8_t num_peaks = 0;
+    uint8_t healthy_peaks = 0;
     if (calculate_filtered_noise(FrequencyPeak::LOWER_SHOULDER, FrequencyPeak::LOWER_SHOULDER, freqs, config)) {
-        num_peaks++;
+        healthy_peaks |= 1U << FrequencyPeak::LOWER_SHOULDER;
     }
     if (calculate_filtered_noise(FrequencyPeak::UPPER_SHOULDER, FrequencyPeak::UPPER_SHOULDER, freqs, config)) {
-        num_peaks++;
+        healthy_peaks |= 1U << FrequencyPeak::UPPER_SHOULDER;
     }
     if (calculate_filtered_noise(FrequencyPeak::CENTER, FrequencyPeak::CENTER, freqs, config)) {
-        num_peaks++;
+        healthy_peaks |= 1U << FrequencyPeak::CENTER;
     }
     // record the number of cycles where something was tracked
     _distorted_cycles[_update_axis] = constrain_int16(_distorted_cycles[_update_axis] + 1, 0, FFT_MAX_MISSED_UPDATES);
@@ -1255,7 +1264,7 @@ uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, con
 
     update_snr_values(freqs);
 
-    return num_peaks;
+    return healthy_peaks;
 }
 
 // calculate noise frequencies from FFT data provided by the HAL subsystem

@@ -196,7 +196,7 @@ private:
     void log_noise_peak(uint8_t id, FrequencyPeak peak) const;
     // calculate the peak noise frequency
     void calculate_noise(bool calibrating, const EngineConfig& config);
-    // calculate noise peaks based on energy and history
+    // calculate noise peaks based on energy and history, returns a bitmask of the tracked peaks that are healthy
     uint8_t calculate_tracking_peaks(float& weighted_peak_freq_hz, bool calibrating, const EngineConfig& config);
     uint8_t calculate_tracking_peaks(float& weighted_center_freq_hz, const FrequencyData& freqs, const EngineConfig& config);
     // calculate noise peak frequency characteristics
@@ -243,6 +243,8 @@ private:
         // fft engine health
         Vector3<uint8_t> _health;
         Vector3ul _health_ms;
+        // bitmask of the tracked peaks that are healthy, _health is the number of them
+        Vector3<uint8_t> _healthy_peaks;
         // fft engine output rate
         uint32_t _output_cycle_ms;
         // tracked frequency peak for the purposes of notching
@@ -301,6 +303,8 @@ private:
     uint8_t _tracked_peaks;
     // engine health in tracked peaks per axis
     Vector3<uint8_t> _health;
+    // bitmask of the healthy tracked peaks per axis
+    Vector3<uint8_t> _healthy_peaks;
     // engine health on roll/pitch/yaw
     Vector3<uint8_t> _rpy_health;
     // averaged throttle output over averaging period
