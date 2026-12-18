@@ -1575,7 +1575,10 @@ float AP_GyroFFT::self_test_bin_frequencies()
 
     float max_divergence = 0;
 
-    for (uint16_t bin = _config._fft_start_bin; bin <= _config._fft_end_bin; bin++) {
+    // a signal in the first bin is not a peak when fixed peaks are tracked
+    const uint16_t first_bin = _config._fft_start_bin + (_config._track_fixed_peaks ? 1 : 0);
+
+    for (uint16_t bin = first_bin; bin <= _config._fft_end_bin; bin++) {
         // the algorithm will only ever return values in this range
         float frequency = constrain_float(bin * _state->_bin_resolution, _fft_min_hz, _fft_max_hz);
         max_divergence = MAX(max_divergence, self_test(frequency, test_window)); // test bin centers
