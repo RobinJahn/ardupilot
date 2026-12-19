@@ -57,11 +57,9 @@ extern const AP_HAL::HAL& hal;
 #define FFT_HARMONIC_FIT_MULT       50.0f
 #define FFT_HARMONIC_FIT_TRACK_ROLL    4
 #define FFT_HARMONIC_FIT_TRACK_PITCH   5
-// distance in FFT bins beyond which a signal is another peak and not the tracked peak that has moved.
-// The peak of one signal moves by less than a bin from one frame to the next, two peaks are at least a bin apart
-#ifndef FFT_FIXED_PEAK_JUMP_BINS
-#define FFT_FIXED_PEAK_JUMP_BINS    1.6f
-#endif
+// cutoff of the filter on the frequency of a peak at a fixed frequency, as a fraction of the highest cutoff.
+// The 0.1 used for motor noise after the filters takes too long to get to a signal that has changed
+#define FFT_FIXED_PEAK_FILTER_SCALE 0.3f
 
 // table of user settable parameters
 const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
@@ -174,7 +172,7 @@ const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
 
     // @Param: OPTIONS
     // @DisplayName: FFT options
-    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A signal that is new, or far from the frequency of the peak, is followed at once instead of being smoothed. A signal in the first frequency bin of the range or above the range is ignored
+    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A signal in the first frequency bin of the range or above the range is ignored
     // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise,2:Track fixed peaks
     // @User: Advanced
     // @RebootRequired: True
@@ -351,6 +349,9 @@ __INITFUNC__ void AP_GyroFFT::init(uint16_t loop_rate_hz)
         // smooth the bandwidth output more aggressively
         _center_bandwidth_filter[peak].set_cutoff_frequency(output_rate, output_rate * 0.25f * scale_factor);
     }
+    // the cutoff for the frequency can be changed in update_parameters()
+    _output_rate_hz = output_rate;
+    _freq_filter_cutoff_hz = _freq_filter_default_hz = output_rate * 0.48f * scale_factor;
 
     // turn down the SNR threshold if examining post-filter
     if (using_post_filter_samples()) {
@@ -569,6 +570,12 @@ void AP_GyroFFT::update_parameters(bool force)
     _fft_max_hz.set(MIN(_fft_max_hz, _fft_sampling_rate_hz * 0.48));
     _config._snr_threshold_db = _snr_threshold_db;
     _config._track_fixed_peaks = (_options & uint32_t(Options::TrackFixedPeaks)) != 0;
+    // the frequency of motor noise is smoothed as set up in init(). A peak at a fixed frequency does not
+    // move with the throttle, it is smoothed less so that it gets to a signal that has changed sooner
+    _config._freq_filter_cutoff_hz = _freq_filter_default_hz;
+    if (_config._track_fixed_peaks) {
+        _config._freq_filter_cutoff_hz = MAX(_freq_filter_default_hz, _output_rate_hz * 0.48f * FFT_FIXED_PEAK_FILTER_SCALE);
+    }
     _config._fft_min_hz = _fft_min_hz;
     _config._fft_max_hz = _fft_max_hz;
     // determine the start FFT bin for all frequency detection
@@ -1172,6 +1179,15 @@ float AP_GyroFFT::get_weighted_noise_center_bandwidth_hz() const
 // called from FFT thread
 void AP_GyroFFT::calculate_noise(bool calibrating, const EngineConfig& config)
 {
+    // set the filters on the frequency of the peaks to the configured cutoff. Done here so that the
+    // filters are changed by the thread that runs them
+    if (is_positive(config._freq_filter_cutoff_hz) && !is_equal(config._freq_filter_cutoff_hz, _freq_filter_cutoff_hz)) {
+        _freq_filter_cutoff_hz = config._freq_filter_cutoff_hz;
+        for (uint8_t peak = 0; peak < FrequencyPeak::MAX_TRACKED_PEAKS; peak++) {
+            _center_freq_filter[peak].set_cutoff_frequency(_output_rate_hz, _freq_filter_cutoff_hz);
+        }
+    }
+
     // calculate the SNR and center frequency energy
     float weighted_center_freq_hz = 0.0f;
 
@@ -1361,12 +1377,10 @@ bool AP_GyroFFT::calculate_filtered_noise(FrequencyPeak target_peak, FrequencyPe
         update_tl_center_freq_energy(target_peak, _update_axis, _state->get_freq_bin(nb) * peak_data->_noise_width_hz * 0.8333f);
         update_tl_noise_center_bandwidth_hz(target_peak, _update_axis, peak_data->_noise_width_hz);
         const float freq_hz = freqs.get_weighted_frequency(FrequencyPeak(source_peak));
-        // a signal at a fixed frequency that is new to this peak, or further from it than one signal moves
-        // between two frames, is another signal. Start at its frequency, smoothing would sweep the peak
-        // through the frequencies in between
-        if (config._track_fixed_peaks &&
-            (!(_acquired_peaks[_update_axis] & (1U << target_peak)) ||
-             fabsf(freq_hz - get_tl_noise_center_freq_hz(target_peak, _update_axis)) > FFT_FIXED_PEAK_JUMP_BINS * _state->_bin_resolution)) {
+        // a peak at a fixed frequency that has no signal starts at the frequency of a new one, smoothing
+        // would sweep it there from where its last signal was. A peak that has a signal is smoothed,
+        // so that a single frame of another signal does not move it
+        if (config._track_fixed_peaks && !(_acquired_peaks[_update_axis] & (1U << target_peak))) {
             reset_tl_noise_center_freq_hz(target_peak, _update_axis, freq_hz);
         } else {
             update_tl_noise_center_freq_hz(target_peak, _update_axis, freq_hz);

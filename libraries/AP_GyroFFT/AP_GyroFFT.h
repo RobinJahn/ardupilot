@@ -144,6 +144,8 @@ private:
         float _snr_threshold_db;
         // track peaks that come and go at fixed frequencies
         bool _track_fixed_peaks;
+        // cutoff of the filter on the frequency of the tracked peaks
+        float _freq_filter_cutoff_hz;
     } _config;
 
     // smoothing filter that first takes the median from a sliding window and then
@@ -328,6 +330,11 @@ private:
     MedianLowPassFilter3dFloat _center_bandwidth_filter[FrequencyPeak::MAX_TRACKED_PEAKS];
     // smoothing filter on the frequency fit
     LowPassFilterConstDtFloat _harmonic_fit_filter[XYZ_AXIS_COUNT];
+    // rate at which the smoothing filters are run
+    float _output_rate_hz;
+    // cutoff of the smoothing filter on the output as set up in init() and as in use
+    float _freq_filter_default_hz;
+    float _freq_filter_cutoff_hz;
 
     // configured sampling rate
     uint16_t _fft_sampling_rate_hz;

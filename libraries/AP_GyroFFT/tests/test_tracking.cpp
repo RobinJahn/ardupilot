@@ -74,6 +74,8 @@ public:
             fft->_center_freq_energy_filter[peak].set_cutoff_frequency(output_rate, output_rate * 0.25f * scale_factor);
             fft->_center_bandwidth_filter[peak].set_cutoff_frequency(output_rate, output_rate * 0.25f * scale_factor);
         }
+        fft->_output_rate_hz = output_rate;
+        fft->_freq_filter_cutoff_hz = fft->_freq_filter_default_hz = output_rate * 0.48f * scale_factor;
         // the noise reference stays at zero, which it nearly is on a vehicle at rest
         fft->_thread_state._noise_needs_calibration = 0;
         fft->_initialized = true;
@@ -146,6 +148,19 @@ public:
     float bin_resolution_hz() const
     {
         return fft->_state->_bin_resolution;
+    }
+
+    // whether a notch of this axis is within 12Hz of the frequency, a notch for a peak of this FFT is wider
+    bool has_notch_at(uint8_t axis, float freq_hz) const
+    {
+        float freqs[NUM_PEAKS];
+        const uint8_t num_freqs = notch_freqs_hz(axis, freqs);
+        for (uint8_t i = 0; i < num_freqs; i++) {
+            if (fabsf(freqs[i] - freq_hz) < 12) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // largest distance of a notch frequency of this axis to the nearest of the two given frequencies
@@ -280,8 +295,9 @@ TEST(GyroFFTTracking, ReturningSignal)
 }
 
 /*
-  a signal that is replaced by one at another frequency. With the option the peaks are on one of the
-  two in every frame, without it the peak moves through the frequencies in between
+  a signal that is replaced by one at another frequency. With the option a peak without a signal starts
+  at the new one, so that a notch is on it as soon as it is detected and there is no frame without a
+  notch on one of the two. Without the option the peak moves through the frequencies in between
  */
 TEST(GyroFFTTracking, ReplacedSignal)
 {
@@ -295,18 +311,27 @@ TEST(GyroFFTTracking, ReplacedSignal)
         ASSERT_NEAR(freqs[0], 180, 1);
 
         replay.set_line(PITCH, 0, 300, 2);
-        float max_distance_hz = 0;
-        for (uint16_t frame = 0; frame < 40; frame++) {
+        uint16_t frames_to_notch = 0;
+        uint16_t frames_on_neither = 0;
+        for (uint16_t frame = 1; frame <= 40; frame++) {
             replay.run();
             EXPECT_GT(replay.notch_freqs_hz(PITCH, freqs), 0);
-            max_distance_hz = MAX(max_distance_hz, replay.notch_distance_hz(PITCH, 180, 300));
+            if (replay.has_notch_at(PITCH, 300)) {
+                if (frames_to_notch == 0) {
+                    frames_to_notch = frame;
+                }
+            } else if (!replay.has_notch_at(PITCH, 180)) {
+                frames_on_neither++;
+            }
         }
         EXPECT_EQ(replay.notch_freqs_hz(PITCH, freqs), 1);
         EXPECT_NEAR(freqs[0], 300, 1);
         if (fixed_peaks) {
-            EXPECT_LT(max_distance_hz, replay.bin_resolution_hz());
+            EXPECT_LE(frames_to_notch, 3);
+            EXPECT_EQ(frames_on_neither, 0);
         } else {
-            EXPECT_GT(max_distance_hz, replay.bin_resolution_hz() * 2);
+            EXPECT_GE(frames_to_notch, 8);
+            EXPECT_GE(frames_on_neither, 4);
         }
     }
 }
