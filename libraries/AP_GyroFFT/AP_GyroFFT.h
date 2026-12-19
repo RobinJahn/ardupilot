@@ -383,6 +383,8 @@ private:
     AP_Int8 _num_frames;
     // mask of IMUs to record gyro frames after the filter bank
     AP_Int32 _options;
+    // cutoff of the filter on the frequency of the peaks when fixed peaks are tracked
+    AP_Float _peak_filter_hz;
     AP_InertialSensor* _ins;
 #if DEBUG_FFT
     uint32_t _last_output_ms;

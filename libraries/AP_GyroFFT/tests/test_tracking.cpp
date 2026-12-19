@@ -110,6 +110,19 @@ public:
         lines[axis][line].amplitude_dps = amplitude_dps;
     }
 
+    // the cutoff of the filter on the frequency of fixed peaks, as the parameter when it is changed
+    void set_peak_filter(float cutoff_hz)
+    {
+        fft->_peak_filter_hz.set(cutoff_hz);
+        fft->update_parameters(true);
+    }
+
+    // the cutoff that the filters on the peak frequencies are set to
+    float peak_filter_hz() const
+    {
+        return fft->_freq_filter_cutoff_hz;
+    }
+
     // run FFT frames on all three axes, as AP_GyroFFT::run_cycle() and AP_GyroFFT::update()
     void run(uint16_t frames = 1)
     {
@@ -538,6 +551,76 @@ TEST(GyroFFTTracking, HealthyPeaksAreListed)
     EXPECT_EQ(replay.notch_freqs_hz(PITCH, freqs), 0);
     EXPECT_EQ(replay.notch_freqs_hz(YAW, freqs), 0);
     EXPECT_FLOAT_EQ(replay.fft->get_weighted_noise_center_freq_hz(), MIN_HZ);
+}
+
+/*
+  the cutoff of the filter on the frequency of the peaks. Fixed peaks are smoothed less than motor noise
+  after the filters, by a default or as the parameter says. Without the option the parameter is not used
+ */
+TEST(GyroFFTTracking, PeakFilter)
+{
+    const float frame_rate_hz = float(SAMPLE_RATE_HZ) / (WINDOW_SIZE / 4);
+
+    {
+        ReplayGyroFFT replay(OPTION_POST_FILTER);
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.048f);
+        replay.set_peak_filter(20);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.048f);
+    }
+    {
+        // the FFT before the filters has the highest cutoff with and without the option
+        ReplayGyroFFT replay(OPTION_FIXED_PEAKS);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.48f);
+    }
+    {
+        ReplayGyroFFT replay(OPTION_POST_FILTER | OPTION_FIXED_PEAKS);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.144f);
+        // a change of the parameter is taken up with the next frame
+        replay.set_peak_filter(20);
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.144f);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), 20);
+        // limited to what the filter can do, and to what lets a peak follow its signal
+        replay.set_peak_filter(1000);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.48f);
+        replay.set_peak_filter(0.01f);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), 1);
+        replay.set_peak_filter(-5);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.144f);
+    }
+
+    // a signal that moves by 125Hz per second, the peak is the closer behind it the higher the cutoff.
+    // 3Hz is what motor noise after the filters is smoothed with
+    float lag_hz[2][3] {};
+    const float cutoff_hz[3] { 3, 0, 30 };
+    for (const bool fixed_peaks : {false, true}) {
+        for (uint8_t i = 0; i < 3; i++) {
+            ReplayGyroFFT replay(OPTION_POST_FILTER | (fixed_peaks ? OPTION_FIXED_PEAKS : 0));
+            replay.set_peak_filter(cutoff_hz[i]);
+            float freq_hz = 200;
+            replay.set_line(ROLL, 0, freq_hz, 2);
+            replay.run(40);
+            for (uint16_t frame = 0; frame < 60; frame++) {
+                freq_hz += 2;
+                replay.set_line(ROLL, 0, freq_hz, 2);
+                replay.run();
+            }
+            lag_hz[fixed_peaks][i] = freq_hz - replay.peak_freq_hz(ROLL, 0);
+        }
+    }
+    EXPECT_GT(lag_hz[true][0], lag_hz[true][1] + 2);
+    EXPECT_GT(lag_hz[true][1], lag_hz[true][2] + 0.5f);
+    EXPECT_GT(lag_hz[true][2], 0);
+    // without the option the parameter changes nothing
+    EXPECT_FLOAT_EQ(lag_hz[false][0], lag_hz[false][1]);
+    EXPECT_FLOAT_EQ(lag_hz[false][0], lag_hz[false][2]);
+    EXPECT_FLOAT_EQ(lag_hz[false][0], lag_hz[true][0]);
 }
 
 /*
