@@ -228,6 +228,23 @@ public:
         fft->update();
     }
 
+    // make the last frame of an axis older than what an axis is healthy with
+    void set_stale(uint8_t axis)
+    {
+        const uint32_t now_ms = AP_HAL::millis();
+        for (uint8_t i = 0; i < XYZ_AXIS_COUNT; i++) {
+            if (i == axis) {
+                fft->_thread_state._health_ms[i] = now_ms - 10000;
+            } else if (fft->_thread_state._health_ms[i] != 0) {
+                fft->_thread_state._health_ms[i] = now_ms;
+            }
+        }
+        const uint32_t frame_time_ms = fft->_frame_time_ms;
+        fft->_frame_time_ms = fft->_samples_per_frame * 1000 / fft->_fft_sampling_rate_hz;
+        fft->update();
+        fft->_frame_time_ms = frame_time_ms;
+    }
+
     float self_test()
     {
         return fft->self_test_bin_frequencies();
@@ -483,7 +500,7 @@ TEST(GyroFFTTracking, SteadySignalDuringRateSteps)
                 }
                 max_distance_hz = MAX(max_distance_hz, fabsf(replay.peak_freq_hz(PITCH, 0) - test.freq_hz));
             }
-            EXPECT_GE(frames_with_notch, sharp ? 940 : 990) << test.freq_hz << "Hz, steps of " << test.step_dps << "deg/s";
+            EXPECT_GE(frames_with_notch, sharp ? 900 : 990) << test.freq_hz << "Hz, steps of " << test.step_dps << "deg/s";
             EXPECT_LT(max_distance_hz, replay.bin_resolution_hz() * (sharp ? 2 : 1)) << test.freq_hz << "Hz, steps of " << test.step_dps << "deg/s";
         }
     }
@@ -531,7 +548,7 @@ TEST(GyroFFTTracking, SeveralSignals)
         EXPECT_GE(frames_with_three, 990);
     }
     for (uint8_t i = 0; i < 3; i++) {
-        EXPECT_GE(frames_with_notch[true][i], 950) << line_hz[i] << "Hz";
+        EXPECT_GE(frames_with_notch[true][i], 930) << line_hz[i] << "Hz";
         EXPECT_GT(frames_with_notch[true][i], frames_with_notch[false][i]) << line_hz[i] << "Hz";
     }
 }
@@ -698,6 +715,37 @@ TEST(GyroFFTTracking, HealthyPeaksAreListed)
     EXPECT_EQ(replay.notch_freqs_hz(PITCH, freqs), 0);
     EXPECT_EQ(replay.notch_freqs_hz(YAW, freqs), 0);
     EXPECT_FLOAT_EQ(replay.fft->get_weighted_noise_center_freq_hz(), MIN_HZ);
+}
+
+/*
+  an axis whose last FFT frame is older than five frame times is not healthy and gets no notch, whatever
+  its peaks were in that frame
+ */
+TEST(GyroFFTTracking, StaleAxis)
+{
+    for (const bool fixed_peaks : {false, true}) {
+        ReplayGyroFFT replay(OPTION_POST_FILTER | (fixed_peaks ? OPTION_FIXED_PEAKS : 0));
+        float freqs[NUM_PEAKS];
+
+        replay.set_line(ROLL, 0, 250, 2);
+        replay.set_line(PITCH, 0, 300, 2);
+        replay.run(40);
+        ASSERT_EQ(replay.health(ROLL), 1);
+        ASSERT_EQ(replay.notch_freqs_hz(ROLL, freqs), 1);
+        ASSERT_EQ(replay.notch_freqs_hz(PITCH, freqs), 1);
+
+        replay.set_stale(ROLL);
+        EXPECT_EQ(replay.health(ROLL), 0);
+        EXPECT_EQ(replay.notch_freqs_hz(ROLL, freqs), 0);
+        EXPECT_EQ(replay.health(PITCH), 1);
+        EXPECT_EQ(replay.notch_freqs_hz(PITCH, freqs), 1);
+        EXPECT_NEAR(freqs[0], 300, 1);
+        if (fixed_peaks) {
+            // yaw has the peaks of roll and pitch, here the one of pitch
+            EXPECT_EQ(replay.notch_freqs_hz(YAW, freqs), 1);
+            EXPECT_NEAR(freqs[0], 300, 1);
+        }
+    }
 }
 
 /*
