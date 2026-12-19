@@ -4,6 +4,7 @@
 #include <AP_GyroFFT/AP_GyroFFT.h>
 #include <AP_Arming/AP_Arming.h>
 #include <AP_Math/AP_Math.h>
+#include <GCS_MAVLink/GCS_Dummy.h>
 
 const AP_HAL::HAL& hal = AP_HAL::get_HAL();
 
@@ -16,6 +17,9 @@ public:
     bool arm(AP_Arming::Method method, bool do_arming_checks=true) override { return false; }
 };
 static Arming arming;
+
+// a failing self-test sends a message
+static GCS_Dummy _gcs;
 
 #define SAMPLE_RATE_HZ 4000
 #define WINDOW_SIZE 256
@@ -40,7 +44,7 @@ public:
         float phase;
     };
 
-    ReplayGyroFFT(uint32_t options, uint16_t window_size = WINDOW_SIZE, uint16_t sample_rate_hz = SAMPLE_RATE_HZ, uint16_t min_hz = MIN_HZ)
+    ReplayGyroFFT(uint32_t options, uint16_t window_size = WINDOW_SIZE, uint16_t min_hz = MIN_HZ, uint16_t sample_rate_hz = SAMPLE_RATE_HZ)
     {
         AP_GyroFFT::_singleton = nullptr;
         fft = NEW_NOTHROW AP_GyroFFT();
@@ -59,7 +63,9 @@ public:
         fft->_tracked_peaks = NUM_PEAKS;
         fft->_harmonic_multiplier = 2.0f;
         fft->_state = hal.dsp->fft_init(window_size, sample_rate_hz, 0);
-        fft->_frame_time_ms = fft->_samples_per_frame * 1000 / sample_rate_hz;
+        // an axis is not healthy when its last frame is older than five frame times. The frames of this
+        // test are not run in real time
+        fft->_frame_time_ms = 60000;
         const float output_rate = float(sample_rate_hz) / fft->_samples_per_frame;
         for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
             fft->_thread_state._center_freq_hz[axis] = min_hz;
@@ -110,6 +116,17 @@ public:
         lines[axis][line].amplitude_dps = amplitude_dps;
     }
 
+    // a body rate on one axis that changes direction every half period, as with stick inputs. It is a
+    // square wave through a number of low-pass filters, the more of them the smoother the change.
+    // An amplitude of zero removes it
+    void set_rate_steps(uint8_t axis, float amplitude_dps, float period_s, float filter_hz = 30, uint8_t num_filters = 1)
+    {
+        step_amplitude_dps[axis] = amplitude_dps;
+        step_period_samples[axis] = period_s * fft->_fft_sampling_rate_hz;
+        step_filter_hz[axis] = filter_hz;
+        step_num_filters[axis] = MIN(num_filters, MAX_STEP_FILTERS);
+    }
+
     // the cutoff of the filter on the frequency of fixed peaks, as the parameter when it is changed
     void set_peak_filter(float cutoff_hz)
     {
@@ -121,6 +138,12 @@ public:
     float peak_filter_hz() const
     {
         return fft->_freq_filter_cutoff_hz;
+    }
+
+    // white noise on all axes
+    void set_noise(float rms_dps)
+    {
+        noise_dps = rms_dps * sqrtf(3);
     }
 
     // run FFT frames on all three axes, as AP_GyroFFT::run_cycle() and AP_GyroFFT::update()
@@ -221,18 +244,36 @@ private:
 
     float next_sample(uint8_t axis)
     {
-        // noise that is well below what is detected as a signal
-        float sample = radians(0.02f) * (random() * 2.0f - 1.0f);
+        float sample = radians(noise_dps) * (random() * 2.0f - 1.0f);
         for (auto &line : lines[axis]) {
             sample += radians(line.amplitude_dps) * sinf(line.phase);
             line.phase = wrap_2PI(line.phase + 2.0f * M_PI * line.freq_hz / fft->_fft_sampling_rate_hz);
         }
+        if (step_period_samples[axis] > 0) {
+            float rate_dps = (sample_count[axis] % step_period_samples[axis]) * 2 < step_period_samples[axis] ? step_amplitude_dps[axis] : -step_amplitude_dps[axis];
+            const float alpha = calc_lowpass_alpha_dt(1.0f / fft->_fft_sampling_rate_hz, step_filter_hz[axis]);
+            for (uint8_t i = 0; i < step_num_filters[axis]; i++) {
+                step_rate_dps[axis][i] += (rate_dps - step_rate_dps[axis][i]) * alpha;
+                rate_dps = step_rate_dps[axis][i];
+            }
+            sample += radians(rate_dps);
+        }
+        sample_count[axis]++;
         // the scale of the gyro window of the inertial sensor
         return sample * (INT16_MAX / radians(2000));
     }
 
     FloatBuffer samples[XYZ_AXIS_COUNT];
     Line lines[XYZ_AXIS_COUNT][3] {};
+    float step_amplitude_dps[XYZ_AXIS_COUNT] {};
+    uint32_t step_period_samples[XYZ_AXIS_COUNT] {};
+    static const uint8_t MAX_STEP_FILTERS = 3;
+    float step_rate_dps[XYZ_AXIS_COUNT][MAX_STEP_FILTERS] {};
+    float step_filter_hz[XYZ_AXIS_COUNT] {};
+    uint8_t step_num_filters[XYZ_AXIS_COUNT] {};
+    uint32_t sample_count[XYZ_AXIS_COUNT] {};
+    // noise that is well below what is detected as a signal
+    float noise_dps = 0.02f;
     uint32_t seed = 12345;
 };
 
@@ -407,6 +448,112 @@ TEST(GyroFFTTracking, DriftingSignalIsSmoothed)
     // behind the signal by the delay of the smoothing
     EXPECT_GT(freq_hz - last_hz, 1);
     EXPECT_LT(freq_hz - last_hz, 6);
+}
+
+/*
+  a steady signal while the body rate changes direction, as with stick inputs. In the frames of such a
+  change the largest peaks can be elsewhere. The median and the low pass on the frequency of a peak that
+  has a signal keep the notch on it. With changes that are much sharper than those of an airframe the
+  peak is moved away for a few frames now and then
+ */
+TEST(GyroFFTTracking, SteadySignalDuringRateSteps)
+{
+    const struct {
+        float freq_hz;
+        float step_dps;
+    } cases[] = { {250, 150}, {235, 150}, {350, 400}, {150, 400} };
+
+    for (const bool sharp : {false, true}) {
+        for (const auto &test : cases) {
+            ReplayGyroFFT replay(OPTION_POST_FILTER | OPTION_FIXED_PEAKS);
+            replay.set_line(PITCH, 0, test.freq_hz, 1);
+            replay.run(40);
+            // a change of direction every quarter of a second
+            if (sharp) {
+                replay.set_rate_steps(PITCH, test.step_dps, 0.5f, 30, 1);
+            } else {
+                replay.set_rate_steps(PITCH, test.step_dps, 0.5f, 25, 2);
+            }
+            uint16_t frames_with_notch = 0;
+            float max_distance_hz = 0;
+            for (uint16_t frame = 0; frame < 1000; frame++) {
+                replay.run();
+                if (replay.has_notch_at(PITCH, test.freq_hz)) {
+                    frames_with_notch++;
+                }
+                max_distance_hz = MAX(max_distance_hz, fabsf(replay.peak_freq_hz(PITCH, 0) - test.freq_hz));
+            }
+            EXPECT_GE(frames_with_notch, sharp ? 940 : 990) << test.freq_hz << "Hz, steps of " << test.step_dps << "deg/s";
+            EXPECT_LT(max_distance_hz, replay.bin_resolution_hz() * (sharp ? 2 : 1)) << test.freq_hz << "Hz, steps of " << test.step_dps << "deg/s";
+        }
+    }
+}
+
+/*
+  three signals on one axis whose order by size changes. The peaks stay with the signals they are near
+  to, but now and then they are given the signals in the order of their size. Smoothed less, a peak is
+  back at its signal sooner, so each signal has its notch in more of the frames with the option
+ */
+TEST(GyroFFTTracking, SeveralSignals)
+{
+    const float line_hz[3] { 180, 260, 340 };
+    uint16_t frames_with_notch[2][3] {};
+
+    for (const bool fixed_peaks : {false, true}) {
+        ReplayGyroFFT replay(OPTION_POST_FILTER | (fixed_peaks ? OPTION_FIXED_PEAKS : 0));
+        float freqs[NUM_PEAKS];
+        float amplitude_dps[3] { 2, 1.5f, 1 };
+        uint16_t frames_with_three = 0;
+
+        for (uint16_t frame = 0; frame < 1020; frame++) {
+            if (frame % 50 == 0) {
+                const float first_dps = amplitude_dps[0];
+                amplitude_dps[0] = amplitude_dps[1];
+                amplitude_dps[1] = amplitude_dps[2];
+                amplitude_dps[2] = first_dps;
+                for (uint8_t i = 0; i < 3; i++) {
+                    replay.set_line(ROLL, i, line_hz[i], amplitude_dps[i]);
+                }
+            }
+            replay.run();
+            if (frame < 20) {
+                continue;
+            }
+            for (uint8_t i = 0; i < 3; i++) {
+                if (replay.has_notch_at(ROLL, line_hz[i])) {
+                    frames_with_notch[fixed_peaks][i]++;
+                }
+            }
+            if (replay.notch_freqs_hz(ROLL, freqs) == NUM_PEAKS) {
+                frames_with_three++;
+            }
+        }
+        EXPECT_GE(frames_with_three, 990);
+    }
+    for (uint8_t i = 0; i < 3; i++) {
+        EXPECT_GE(frames_with_notch[true][i], 950) << line_hz[i] << "Hz";
+        EXPECT_GT(frames_with_notch[true][i], frames_with_notch[false][i]) << line_hz[i] << "Hz";
+    }
+}
+
+/*
+  a signal just above what is detected, in noise that gives peaks of its own now and then. The notch
+  stays on the signal
+ */
+TEST(GyroFFTTracking, WeakSignalInNoise)
+{
+    ReplayGyroFFT replay(OPTION_POST_FILTER | OPTION_FIXED_PEAKS);
+    replay.set_noise(1.0f);
+    replay.set_line(PITCH, 0, 250, 0.4f);
+    replay.run(40);
+    uint16_t frames_with_notch = 0;
+    for (uint16_t frame = 0; frame < 2000; frame++) {
+        replay.run();
+        if (replay.has_notch_at(PITCH, 250)) {
+            frames_with_notch++;
+        }
+    }
+    EXPECT_GE(frames_with_notch, 1900);
 }
 
 /*
@@ -631,10 +778,15 @@ TEST(GyroFFTTracking, SelfTest)
     for (const uint16_t min_hz : {50, 110, 165}) {
         for (const uint16_t window_size : {64, 128, 256}) {
             for (const bool fixed_peaks : {false, true}) {
-                ReplayGyroFFT replay(OPTION_POST_FILTER | (fixed_peaks ? OPTION_FIXED_PEAKS : 0), window_size, SAMPLE_RATE_HZ, min_hz);
+                ReplayGyroFFT replay(OPTION_POST_FILTER | (fixed_peaks ? OPTION_FIXED_PEAKS : 0), window_size, min_hz);
                 EXPECT_LE(replay.self_test(), MAX(replay.bin_resolution_hz() * 0.5f, 1));
             }
         }
+    }
+    // a range that starts below the first bin, which is then the start bin as well
+    for (const bool fixed_peaks : {false, true}) {
+        ReplayGyroFFT replay(OPTION_POST_FILTER | (fixed_peaks ? OPTION_FIXED_PEAKS : 0), 64, 20, 3200);
+        EXPECT_LE(replay.self_test(), MAX(replay.bin_resolution_hz() * 0.5f, 1));
     }
 }
 
