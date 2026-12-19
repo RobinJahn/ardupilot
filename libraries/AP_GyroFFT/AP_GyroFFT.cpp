@@ -60,8 +60,6 @@ extern const AP_HAL::HAL& hal;
 // cutoff of the filter on the frequency of a peak at a fixed frequency, as a fraction of the highest cutoff.
 // The 0.1 used for motor noise after the filters takes too long to get to a signal that has changed
 #define FFT_FIXED_PEAK_FILTER_SCALE 0.3f
-// lowest cutoff of that filter that can be configured, a peak has to be able to follow its signal
-#define FFT_PEAK_FILTER_MIN_HZ      1.0f
 
 // table of user settable parameters
 const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
@@ -182,7 +180,7 @@ const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
 
     // @Param: PEAK_FILT
     // @DisplayName: FFT fixed peak frequency filter
-    // @Description: Cutoff frequency of the low-pass filter on the frequency of the noise peaks when fixed peaks are tracked (FFT_OPTIONS bit 2). A higher value gets a peak to a signal that has changed sooner, a lower value rejects more of the variation from one FFT frame to the next. Zero selects 0.144 times the rate of the FFT frames, which is 9Hz for 62 frames per second, or 0.48 times that rate if the FFT is applied before the filter bank. The value is limited to 0.48 times the rate of the FFT frames. Not used unless fixed peaks are tracked. A change takes effect while disarmed.
+    // @Description: Cutoff frequency of the low-pass filter on the frequency of the noise peaks when fixed peaks are tracked (FFT_OPTIONS bit 2). A higher value gets a peak to a signal that has changed sooner, a lower value rejects more of the variation from one FFT frame to the next. Zero or less selects the default, 0.144 times the rate of the FFT frames, which is 9Hz for 62 frames per second. Other values are limited to between the cutoff that is used without the option, 0.048 times the rate of the FFT frames, and the highest possible one, 0.48 times that rate, which is 3Hz to 30Hz for 62 frames per second. If the FFT is applied before the filter bank the cutoff is always the highest one. Not used unless fixed peaks are tracked. A change takes effect while disarmed.
     // @Range: 0 50
     // @Units: Hz
     // @User: Advanced
@@ -586,7 +584,8 @@ void AP_GyroFFT::update_parameters(bool force)
     if (_config._track_fixed_peaks) {
         const float max_cutoff_hz = _output_rate_hz * 0.48f;
         if (is_positive(_peak_filter_hz.get())) {
-            _config._freq_filter_cutoff_hz = MIN(MAX(_peak_filter_hz.get(), FFT_PEAK_FILTER_MIN_HZ), max_cutoff_hz);
+            // not below the cutoff for motor noise, a fixed peak would follow its signal worse than without the option
+            _config._freq_filter_cutoff_hz = MIN(MAX(_peak_filter_hz.get(), _freq_filter_default_hz), max_cutoff_hz);
         } else {
             _config._freq_filter_cutoff_hz = MAX(_freq_filter_default_hz, max_cutoff_hz * FFT_FIXED_PEAK_FILTER_SCALE);
         }

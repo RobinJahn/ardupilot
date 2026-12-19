@@ -730,13 +730,16 @@ TEST(GyroFFTTracking, PeakFilter)
         EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.144f);
         replay.run();
         EXPECT_FLOAT_EQ(replay.peak_filter_hz(), 20);
-        // limited to what the filter can do, and to what lets a peak follow its signal
+        // limited to what the filter can do, and to the cutoff without the option
         replay.set_peak_filter(1000);
         replay.run();
         EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.48f);
         replay.set_peak_filter(0.01f);
         replay.run();
-        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), 1);
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.048f);
+        replay.set_peak_filter(2);
+        replay.run();
+        EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.048f);
         replay.set_peak_filter(-5);
         replay.run();
         EXPECT_FLOAT_EQ(replay.peak_filter_hz(), frame_rate_hz * 0.144f);
