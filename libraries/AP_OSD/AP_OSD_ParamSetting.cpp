@@ -474,6 +474,8 @@ void AP_OSD_ParamSetting::save_as_new()
     _param_group.save();
     _param_key.save();
     _param_idx.save();
+    // the type was that of the old parameter and has been cleared
+    _type.save();
     // the user has configured the range and increment, but the parameter
     // is no longer valid so reset these to guessed values
     guess_ranges(true);
