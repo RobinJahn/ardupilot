@@ -42,6 +42,7 @@ public:
         FFTPostFilter = 1 << 0,
         ESCNoiseCheck = 1 << 1,
         TrackFixedPeaks = 1 << 2,
+        NoYaw = 1 << 3,
     };
 
     AP_GyroFFT();
@@ -302,6 +303,8 @@ private:
     AP_HAL::DSP::FFTWindowState* _state;
     // update state machine step information
     uint8_t _update_axis;
+    // number of gyro axes that are analysed: all of them, or roll and pitch when yaw is left out
+    uint8_t _num_axes = XYZ_AXIS_COUNT;
     // noise base of the gyros
     Vector3f* _ref_energy;
     // the number of cycles required to have a proper noise reference

@@ -177,8 +177,8 @@ const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
 
     // @Param: OPTIONS
     // @DisplayName: FFT options
-    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A peak that has a signal only follows a signal within 2.5 FFT bins of it, a signal further away is given to a peak that has none. A signal in the first frequency bin of the range or above the range is ignored
-    // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise,2:Track fixed peaks
+    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A peak that has a signal only follows a signal within 2.5 FFT bins of it, a signal further away is given to a peak that has none. A signal in the first frequency bin of the range or above the range is ignored,8:Leave out the yaw axis. It is not analysed, and in a harmonic notch with per-axis FFT (INS_HNTCH_OPTS bit 7) it has no notches instead of those on the combination of roll and pitch
+    // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise,2:Track fixed peaks,3:Leave out yaw
     // @User: Advanced
     // @RebootRequired: True
     AP_GROUPINFO("OPTIONS", 15, AP_GyroFFT, _options, 0),
@@ -371,8 +371,15 @@ __INITFUNC__ void AP_GyroFFT::init(uint16_t loop_rate_hz)
         _snr_threshold_db.set_default(FFT_SNR_PFILT_DEFAULT);
     }
 
+    // the yaw axis can be left out, it then has no cycles and needs no noise reference. Only read here:
+    // an axis that had no noise reference at the start can not be analysed later
+    if (_options & uint32_t(Options::NoYaw)) {
+        _num_axes = 2;
+        _thread_state._noise_needs_calibration &= ~(1U << 2);
+    }
+
     // the number of cycles required to have a proper noise reference
-    _noise_cycles = (_window_size / _samples_per_frame) * XYZ_AXIS_COUNT;
+    _noise_cycles = (_window_size / _samples_per_frame) * _num_axes;
 
     // finally we are done
     _initialized = true;
@@ -534,7 +541,7 @@ uint16_t AP_GyroFFT::run_cycle()
 #endif
 
     // move onto the next axis
-    _update_axis = (_update_axis + 1) % XYZ_AXIS_COUNT;
+    _update_axis = (_update_axis + 1) % _num_axes;
 
     // ready to receive another frame, because lock contention is so expensive we don't lock
     // around this flag but rather rely on the semaphore at the beginning of the loop to
@@ -702,7 +709,7 @@ bool AP_GyroFFT::pre_arm_check(char *failure_msg, const uint8_t failure_msg_len)
     if (_calibrated) {
         // provide the user with some useful information about what they have configured
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "FFT: calibrated %.1fKHz/%.1fHz/%.1fHz", _fft_sampling_rate_hz * 0.001f,
-             _state->_bin_resolution * 0.5, 1000.0f * XYZ_AXIS_COUNT / _frame_time_ms);
+             _state->_bin_resolution * 0.5, 1000.0f * _num_axes / _frame_time_ms);
     }
 
     return _calibrated;
@@ -1013,6 +1020,11 @@ uint8_t AP_GyroFFT::get_weighted_noise_center_frequencies_hz(uint8_t num_freqs, 
 // called from the thread that updates the notches
 uint8_t AP_GyroFFT::get_axis_noise_center_frequencies_hz(uint8_t axis, uint8_t num_freqs, float* freqs) const
 {
+    // an axis that is left out has no notches
+    if (axis >= _num_axes && axis < XYZ_AXIS_COUNT) {
+        return 0;
+    }
+
     // an axis without a peak has nothing to filter when sampling after the other filters. When
     // sampling before them it falls back to the combined frequencies to keep the motor noise covered
     if (analysis_enabled() && axis < 2 && (_health[axis] > 0 || using_post_filter_samples())) {

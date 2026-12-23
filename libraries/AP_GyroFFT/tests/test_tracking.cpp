@@ -27,6 +27,7 @@ static GCS_Dummy _gcs;
 #define MAX_HZ 420
 #define OPTION_POST_FILTER 1U
 #define OPTION_FIXED_PEAKS 4U
+#define OPTION_NO_YAW 8U
 #define ROLL 0
 #define PITCH 1
 #define YAW 2
@@ -82,6 +83,9 @@ public:
         }
         fft->_output_rate_hz = output_rate;
         fft->_freq_filter_cutoff_hz = fft->_freq_filter_default_hz = output_rate * 0.48f * scale_factor;
+        if (options & OPTION_NO_YAW) {
+            fft->_num_axes = 2;
+        }
         // the noise reference stays at zero, which it nearly is on a vehicle at rest
         fft->_thread_state._noise_needs_calibration = 0;
         fft->_initialized = true;
@@ -146,11 +150,11 @@ public:
         noise_dps = rms_dps * sqrtf(3);
     }
 
-    // run FFT frames on all three axes, as AP_GyroFFT::run_cycle() and AP_GyroFFT::update()
+    // run FFT frames on all axes that are analysed, as AP_GyroFFT::run_cycle() and AP_GyroFFT::update()
     void run(uint16_t frames = 1)
     {
         for (uint16_t frame = 0; frame < frames; frame++) {
-            for (uint8_t axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+            for (uint8_t axis = 0; axis < fft->_num_axes; axis++) {
                 for (uint16_t i = 0; i < fft->_samples_per_frame; i++) {
                     samples[axis].push(next_sample(axis));
                 }
@@ -828,6 +832,32 @@ TEST(GyroFFTTracking, HealthyPeaksAreListed)
     EXPECT_EQ(replay.notch_freqs_hz(PITCH, freqs), 0);
     EXPECT_EQ(replay.notch_freqs_hz(YAW, freqs), 0);
     EXPECT_FLOAT_EQ(replay.fft->get_weighted_noise_center_freq_hz(), MIN_HZ);
+}
+
+/*
+  yaw has the notches of roll and pitch together. With the option to leave it out it has none, and the
+  other two axes are as without the option. That its frames are not run is tested in the autotest
+ */
+TEST(GyroFFTTracking, YawLeftOut)
+{
+    for (uint32_t no_yaw : { 0U, OPTION_NO_YAW }) {
+        ReplayGyroFFT replay(OPTION_POST_FILTER | OPTION_FIXED_PEAKS | no_yaw);
+        replay.set_line(ROLL, 0, 180, 1.5f);
+        replay.set_line(PITCH, 0, 260, 1.5f);
+        replay.set_line(YAW, 0, 330, 1.5f);
+        replay.run(SETTLE_FRAMES);
+
+        float notches[NUM_PEAKS];
+        EXPECT_EQ(replay.notch_freqs_hz(ROLL, notches), 1U);
+        EXPECT_NEAR(notches[0], 180, 2);
+        EXPECT_EQ(replay.notch_freqs_hz(PITCH, notches), 1U);
+        EXPECT_NEAR(notches[0], 260, 2);
+        if (no_yaw != 0) {
+            EXPECT_EQ(replay.stage_freqs_hz(YAW, notches), 0U);
+        } else {
+            EXPECT_GE(replay.notch_freqs_hz(YAW, notches), 1U);
+        }
+    }
 }
 
 /*
