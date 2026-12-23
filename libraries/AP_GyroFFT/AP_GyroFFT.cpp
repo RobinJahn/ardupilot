@@ -61,9 +61,10 @@ extern const AP_HAL::HAL& hal;
 // The 0.1 used for motor noise after the filters takes too long to get to a signal that has changed
 #define FFT_FIXED_PEAK_FILTER_SCALE 0.3f
 // distance in FFT bins up to which a signal is the one a tracked peak at a fixed frequency has, and not
-// another one. The peak of one signal moves by less than a bin from one cycle to the next, two peaks are
-// at least a bin apart
-#define FFT_FIXED_PEAK_MAX_DISTANCE_BINS 1.6f
+// another one. The highest point of a signal that is wider than a bin, such as a resonance excited in
+// bursts, moves by two bins and more from one cycle to the next. With a smaller distance each such move
+// starts a second tracked peak beside the first, and with it a second notch on the same signal
+#define FFT_FIXED_PEAK_MAX_DISTANCE_BINS 2.5f
 
 // table of user settable parameters
 const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
@@ -176,7 +177,7 @@ const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
 
     // @Param: OPTIONS
     // @DisplayName: FFT options
-    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A peak that has a signal only follows a signal within 1.6 FFT bins of it, a signal further away is given to a peak that has none. A signal in the first frequency bin of the range or above the range is ignored
+    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A peak that has a signal only follows a signal within 2.5 FFT bins of it, a signal further away is given to a peak that has none. A signal in the first frequency bin of the range or above the range is ignored
     // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise,2:Track fixed peaks
     // @User: Advanced
     // @RebootRequired: True

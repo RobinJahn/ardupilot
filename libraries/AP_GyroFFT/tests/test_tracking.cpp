@@ -525,6 +525,31 @@ TEST(GyroFFTTracking, SignalsTakingTurns)
 }
 
 /*
+  a signal that is wider than a bin has its highest point up to two bins away in the next frame. The
+  peak that has it follows. A second peak beside it would be a second notch on the same signal
+ */
+TEST(GyroFFTTracking, SignalThatSteps)
+{
+    ReplayGyroFFT replay(OPTION_POST_FILTER | OPTION_FIXED_PEAKS);
+    const float freqs_hz[2] { 180, 212 };
+    const uint8_t hold_frames = 8;
+
+    replay.set_line(PITCH, 0, freqs_hz[0], 1.5f);
+    replay.run(SETTLE_FRAMES);
+
+    float notches[NUM_PEAKS];
+    for (uint8_t step = 1; step <= 12; step++) {
+        replay.set_line(PITCH, 0, freqs_hz[step % 2], 1.5f);
+        for (uint8_t frame = 0; frame < hold_frames; frame++) {
+            replay.run();
+            EXPECT_EQ(replay.notch_freqs_hz(PITCH, notches), 1U);
+        }
+        // it is at the signal by the time of the next step
+        EXPECT_TRUE(replay.has_notch_at(PITCH, freqs_hz[step % 2]));
+    }
+}
+
+/*
   a signal that moves slowly is still smoothed with the option: the peak follows it without a jump
   and lags it
  */
