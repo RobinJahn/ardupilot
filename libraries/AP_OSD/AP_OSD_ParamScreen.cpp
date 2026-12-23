@@ -379,6 +379,7 @@ void AP_OSD_ParamScreen::modify_configured_parameter(uint8_t number, Event ev)
     }
 
     if (param != nullptr) {
+        _reassigned |= 1 << (number-1);
         // update the stored index
         setting._param_group.set(setting._current_token.group_element);
         setting._param_key.set(AP_Param::get_persistent_key(setting._current_token.key));
@@ -586,10 +587,17 @@ void AP_OSD_ParamScreen::save_parameters()
             if (p != nullptr) {
                 p->save();
             }
-            params[i].save_as_new();
+            if (_reassigned & (1 << i)) {
+                params[i].save_as_new();
+            } else if (p != nullptr) {
+                // the setting still has its parameter, so the range and increment that the user
+                // configured for it are kept. Guessed ones follow the new value
+                params[i].guess_ranges();
+            }
         }
     }
     _requires_save = 0;
+    _reassigned = 0;
 }
 
 // handle OSD configuration messages

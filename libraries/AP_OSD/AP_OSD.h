@@ -519,6 +519,8 @@ private:
     uint32_t _transition_count;
 #endif
     uint16_t _requires_save;
+    // settings that were given another parameter since the last save
+    uint16_t _reassigned;
 };
 
 #endif // OSD_PARAM_ENABLED
