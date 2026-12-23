@@ -11555,6 +11555,191 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.reboot_sitl()
 
+    def OSDParamSave(self):
+        '''test what the SAVE of the OSD parameter menu stores for a parameter slot'''
+        self.set_parameters({
+            "SERIAL5_PROTOCOL": 42,  # MSP DisplayPort
+            "OSD_TYPE": 5,           # MSP DisplayPort
+            "OSD1_ENABLE": 0,
+            "OSD5_ENABLE": 1,
+            "OSD_CHAN": 12,
+            "OSD_SW_METHOD": 1,      # select screen by PWM range
+            # one action per stick move, however long the move takes
+            "OSD_BTN_DELAY": 2000,
+        })
+        port = self.spare_network_port()
+        self.customise_SITL_commandline([
+            "--serial5=tcp:%u" % port  # serial5 listens on localhost port
+        ])
+
+        screen = 5  # first parameter screen
+        request_id = 0
+
+        def show_menu():
+            # menu gestures need throttle low and yaw centred
+            self.set_rc_from_map({1: 1500, 2: 1500, 3: 1000, 4: 1500, 12: 1500})
+            self.wait_statustext("PreArm: In OSD menu", timeout=60)
+
+        def show_config(index, osd_screen=screen):
+            nonlocal request_id
+            request_id += 1
+            self.mav.mav.osd_param_show_config_send(1, 1, request_id, osd_screen, index)
+            m = self.assert_receive_message(
+                'OSD_PARAM_SHOW_CONFIG_REPLY',
+                condition='OSD_PARAM_SHOW_CONFIG_REPLY.request_id==%u' % request_id,
+                timeout=5,
+            )
+            if m.result != mavutil.mavlink.OSD_PARAM_SUCCESS:
+                raise NotAchievedException("Bad OSD_PARAM_SHOW_CONFIG result %u" % m.result)
+            self.progress("Slot %u of screen %u: %s type %u, %g to %g in steps of %g" %
+                          (index, osd_screen, m.param_id, m.config_type, m.min_value, m.max_value, m.increment))
+            return m
+
+        def config(index, name, config_type, min_value=0, max_value=0, increment=0):
+            nonlocal request_id
+            request_id += 1
+            self.mav.mav.osd_param_config_send(1, 1, request_id, screen, index, name.encode('ascii'),
+                                               config_type, min_value, max_value, increment)
+            m = self.assert_receive_message(
+                'OSD_PARAM_CONFIG_REPLY',
+                condition='OSD_PARAM_CONFIG_REPLY.request_id==%u' % request_id,
+                timeout=5,
+            )
+            if m.result != mavutil.mavlink.OSD_PARAM_SUCCESS:
+                raise NotAchievedException("Bad OSD_PARAM_CONFIG result %u" % m.result)
+
+        def assert_range(index, min_value, max_value, increment):
+            m = show_config(index)
+            if (abs(m.min_value - min_value) > 1e-6 or abs(m.max_value - max_value) > 1e-6 or
+                    abs(m.increment - increment) > 1e-3 * abs(increment)):
+                raise NotAchievedException("Slot %u: expected %g to %g in steps of %g, got %g to %g in steps of %g" %
+                                           (index, min_value, max_value, increment, m.min_value, m.max_value, m.increment))
+            return m
+
+        def stick(channel, pwm, hold=1):
+            '''one move of a stick and back to the centre'''
+            self.set_rc(channel, pwm)
+            self.delay_sim_time(hold)
+            self.set_rc(channel, 1500)
+            self.delay_sim_time(4)
+
+        # roll right enters, roll left leaves, pitch moves through the slots or changes a value
+        def menu_enter(hold=1):
+            stick(1, 2000, hold=hold)
+
+        def menu_exit():
+            stick(1, 1000)
+
+        def menu_up():
+            stick(2, 1000)
+
+        def menu_down():
+            stick(2, 2000)
+
+        # values that the menu changes and saves, to be put back when the test ends
+        self.set_parameters({
+            "ACRO_RP_RATE": self.get_parameter("ACRO_RP_RATE"),
+            "ATC_RAT_RLL_D": self.get_parameter("ATC_RAT_RLL_D"),
+        })
+
+        self.start_subtest("A slot with a range of its own, and one without")
+        config(1, "ACRO_RP_RATE", mavutil.mavlink.OSD_PARAM_NONE, 50, 1080, 10)
+        config(2, "ATC_RAT_RLL_D", mavutil.mavlink.OSD_PARAM_NONE)
+        rate = self.get_parameter("ACRO_RP_RATE")
+        rate_d = self.get_parameter("ATC_RAT_RLL_D")
+        assert_range(1, 50, 1080, 10)
+        assert_range(2, 0, 1, rate_d * 0.01)
+
+        show_menu()
+        self.start_subtest("Change both values and SAVE")
+        menu_enter()   # the value of slot 1
+        menu_up()
+        menu_exit()
+        menu_down()    # slot 2
+        menu_enter()
+        menu_up()
+        menu_exit()
+        menu_up()      # slot 1
+        menu_up()      # SAVE
+        menu_enter()
+        self.assert_parameter_value("ACRO_RP_RATE", rate + 10, epsilon=0.001)
+        self.assert_parameter_value("ATC_RAT_RLL_D", rate_d * 1.01, epsilon=1e-6)
+        # the range that was configured is kept, the guessed one follows the value
+        assert_range(1, 50, 1080, 10)
+        assert_range(2, 0, 1, rate_d * 1.01 * 0.01)
+
+        self.start_subtest("The same after a reboot")
+        self.reboot_sitl()
+        self.assert_parameter_value("ACRO_RP_RATE", rate + 10, epsilon=0.001)
+        self.assert_parameter_value("ATC_RAT_RLL_D", rate_d * 1.01, epsilon=1e-6)
+        assert_range(1, 50, 1080, 10)
+        assert_range(2, 0, 1, rate_d * 1.01 * 0.01)
+
+        self.start_subtest("Give two slots another parameter")
+        config(3, "BATT_FS_LOW_ACT", mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1)
+        m = show_config(3)
+        if m.config_type != mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1:
+            raise NotAchievedException("Expected type %u on slot 3, got %u" %
+                                       (mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1, m.config_type))
+        show_menu()
+        # holding enter goes on from changing the value to changing the parameter
+        menu_enter(hold=8)
+        menu_down()
+        m = show_config(1)
+        new_name_1 = m.param_id
+        if new_name_1 == "ACRO_RP_RATE":
+            raise NotAchievedException("Slot 1 still has ACRO_RP_RATE")
+        # the range of the old parameter must not be used for the new one
+        if m.min_value == 50 or m.max_value == 1080:
+            raise NotAchievedException("Slot 1 has the range of its old parameter, %g to %g" %
+                                       (m.min_value, m.max_value))
+        new_value_1 = self.get_parameter(new_name_1)
+        self.set_parameter(new_name_1, new_value_1)
+        new_value_1 += m.increment
+        menu_exit()    # back to changing the value
+        menu_up()
+        self.assert_parameter_value(new_name_1, new_value_1, epsilon=1e-6)
+        menu_exit()    # back to the slots
+        menu_down()    # slot 2
+        menu_down()    # slot 3
+        menu_enter(hold=8)
+        menu_down()
+        m = show_config(3)
+        new_name_3 = m.param_id
+        if new_name_3 == "BATT_FS_LOW_ACT" or m.config_type != mavutil.mavlink.OSD_PARAM_NONE:
+            raise NotAchievedException("Slot 3 has %s with type %u" % (new_name_3, m.config_type))
+        menu_exit()
+        menu_exit()
+        menu_up()      # slot 2
+        menu_up()      # slot 1
+        menu_up()      # SAVE
+        menu_enter()
+
+        self.start_subtest("The new parameters after a reboot")
+        self.reboot_sitl()
+        self.assert_parameter_value(new_name_1, new_value_1, epsilon=1e-6)
+        m = show_config(1)
+        if m.param_id != new_name_1 or m.min_value == 50 or m.max_value == 1080:
+            raise NotAchievedException("Expected %s on slot 1 with a range of its own, got %s with %g to %g" %
+                                       (new_name_1, m.param_id, m.min_value, m.max_value))
+        m = show_config(3)
+        if m.param_id != new_name_3:
+            raise NotAchievedException("Expected %s on slot 3, got %s" % (new_name_3, m.param_id))
+        if m.config_type != mavutil.mavlink.OSD_PARAM_NONE:
+            raise NotAchievedException("Slot 3 has the type of its old parameter, %u" % m.config_type)
+
+        self.start_subtest("The default slot of the battery failsafe action")
+        m = show_config(9, osd_screen=6)
+        if m.param_id != "BATT_FS_LOW_ACT" or m.config_type != mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1:
+            raise NotAchievedException("Expected BATT_FS_LOW_ACT with type %u, got %s with type %u" %
+                                       (mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1, m.param_id, m.config_type))
+
+        # the slots as they were
+        config(1, "ATC_RAT_RLL_P", mavutil.mavlink.OSD_PARAM_NONE)
+        config(2, "ATC_RAT_RLL_D", mavutil.mavlink.OSD_PARAM_NONE)
+        config(3, "ATC_RAT_RLL_FLTD", mavutil.mavlink.OSD_PARAM_NONE)
+        self.reboot_sitl()
+
     def FlyRangeFinderMAVlink(self):
         '''fly mavlink-connected rangefinder'''
         self.fly_rangefinder_mavlink_distance_sensor()
@@ -17414,6 +17599,7 @@ return update, 1000
             self.GSF,
             self.GSF_reset,
             self.OSDParamConfig,
+            self.OSDParamSave,
             self.AP_Avoidance,
             self.RTL_ALT_FINAL_M,
             self.MissionRTLAltFinalContinue,
