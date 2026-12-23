@@ -60,6 +60,10 @@ extern const AP_HAL::HAL& hal;
 // cutoff of the filter on the frequency of a peak at a fixed frequency, as a fraction of the highest cutoff.
 // The 0.1 used for motor noise after the filters takes too long to get to a signal that has changed
 #define FFT_FIXED_PEAK_FILTER_SCALE 0.3f
+// distance in FFT bins up to which a signal is the one a tracked peak at a fixed frequency has, and not
+// another one. The peak of one signal moves by less than a bin from one cycle to the next, two peaks are
+// at least a bin apart
+#define FFT_FIXED_PEAK_MAX_DISTANCE_BINS 1.6f
 
 // table of user settable parameters
 const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
@@ -172,7 +176,7 @@ const AP_Param::GroupInfo AP_GyroFFT::var_info[] = {
 
     // @Param: OPTIONS
     // @DisplayName: FFT options
-    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A signal in the first frequency bin of the range or above the range is ignored
+    // @Description: FFT configuration options. Values: 1:Apply the FFT *after* the filter bank,2:Check noise at the motor frequencies using ESC data as a reference,4:Track peaks that come and go at fixed frequencies, such as frame resonances, in place of motor noise. A peak without a signal keeps its frequency instead of moving to FFT_MINHZ and is not used until it has a signal again. A peak without a signal starts at the frequency of a new signal instead of being smoothed towards it, and the frequency of a peak that has a signal is smoothed less. A peak that has a signal only follows a signal within 1.6 FFT bins of it, a signal further away is given to a peak that has none. A signal in the first frequency bin of the range or above the range is ignored
     // @Bitmask: 0:Enable post-filter FFT,1:Check motor noise,2:Track fixed peaks
     // @User: Advanced
     // @RebootRequired: True
@@ -1281,6 +1285,12 @@ uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, boo
     uint8_t healthy_peaks = 0;
     FrequencyData freqs(*this, config);
 
+    // peaks at fixed frequencies are assigned by distance only. The self test feeds single tones and
+    // expects them in the order of the HAL
+    if (config._track_fixed_peaks && !calibrating) {
+        return calculate_fixed_tracking_peaks(weighted_center_freq_hz, freqs, config);
+    }
+
     // the noise peaks are returned by the HAL in decreasing order of magnitude, however each peak can temporarily
     // switch places with another depending on a whole host of hardware and software factors
     // thus we must be able to temporarily reassign the peaks so that the filtered values track
@@ -1356,6 +1366,84 @@ uint8_t AP_GyroFFT::calculate_tracking_peaks(float& weighted_center_freq_hz, con
     _distorted_cycles[_update_axis] = constrain_int16(_distorted_cycles[_update_axis] + 1, 0, FFT_MAX_MISSED_UPDATES);
     weighted_center_freq_hz = freqs.get_weighted_frequency(FrequencyPeak::CENTER);
     _thread_state._center_peak[_update_axis] = FrequencyPeak::CENTER;
+
+    update_snr_values(freqs);
+
+    return healthy_peaks;
+}
+
+// assign the peaks of this cycle to the tracked peaks when these are at fixed frequencies, and update them.
+// A tracked peak that has a signal takes the closest peak, if that is no further away than one signal
+// moves. It is never given another signal: that would move it away from its own, which can be missing for
+// some cycles. A peak that is left over is another signal and starts a tracked peak that has none
+// returns a bitmask of the tracked peaks that are healthy
+uint8_t AP_GyroFFT::calculate_fixed_tracking_peaks(float& weighted_center_freq_hz, const FrequencyData& freqs, const EngineConfig& config)
+{
+    const uint8_t acquired_peaks = _acquired_peaks[_update_axis];
+    const float max_distance_hz = FFT_FIXED_PEAK_MAX_DISTANCE_BINS * _state->_bin_resolution;
+    // distances from the peaks of this cycle to the tracked peaks, a peak that is not valid is far from all
+    DistanceMatrix distance_matrix;
+    find_distance_matrix(distance_matrix, freqs, config);
+
+    // the peak of this cycle that each tracked peak is given
+    FrequencyPeak sources[FrequencyPeak::MAX_TRACKED_PEAKS] { FrequencyPeak::NONE, FrequencyPeak::NONE, FrequencyPeak::NONE };
+    uint8_t assigned_peaks = 0;
+
+    // the tracked peaks that have a signal, the closest pair first
+    for (uint8_t n = 0; n < FrequencyPeak::MAX_TRACKED_PEAKS; n++) {
+        float closest_hz = max_distance_hz;
+        uint8_t closest_target = FrequencyPeak::NONE;
+        uint8_t closest_source = FrequencyPeak::NONE;
+        for (uint8_t target = 0; target < FrequencyPeak::MAX_TRACKED_PEAKS; target++) {
+            if (!(acquired_peaks & (1U << target)) || sources[target] != FrequencyPeak::NONE) {
+                continue;
+            }
+            for (uint8_t source = 0; source < FrequencyPeak::MAX_TRACKED_PEAKS; source++) {
+                if (!(assigned_peaks & (1U << source)) && distance_matrix[source][target] <= closest_hz) {
+                    closest_hz = distance_matrix[source][target];
+                    closest_target = target;
+                    closest_source = source;
+                }
+            }
+        }
+        if (closest_target == FrequencyPeak::NONE) {
+            break;
+        }
+        sources[closest_target] = FrequencyPeak(closest_source);
+        assigned_peaks |= 1U << closest_source;
+    }
+
+    // the peaks that are left, largest first, each to the tracked peak without a signal that was last
+    // closest to it. That tracked peak starts at the frequency of the peak
+    for (uint8_t source = 0; source < FrequencyPeak::MAX_TRACKED_PEAKS; source++) {
+        if ((assigned_peaks & (1U << source)) || !freqs.is_valid(FrequencyPeak(source))) {
+            continue;
+        }
+        float closest_hz = FLT_MAX;
+        uint8_t closest_target = FrequencyPeak::NONE;
+        for (uint8_t target = 0; target < FrequencyPeak::MAX_TRACKED_PEAKS; target++) {
+            if (!(acquired_peaks & (1U << target)) && sources[target] == FrequencyPeak::NONE && distance_matrix[source][target] < closest_hz) {
+                closest_hz = distance_matrix[source][target];
+                closest_target = target;
+            }
+        }
+        if (closest_target != FrequencyPeak::NONE) {
+            sources[closest_target] = FrequencyPeak(source);
+            assigned_peaks |= 1U << source;
+        }
+    }
+
+    // a tracked peak that was given none counts a missed cycle
+    uint8_t healthy_peaks = 0;
+    for (uint8_t target = 0; target < FrequencyPeak::MAX_TRACKED_PEAKS; target++) {
+        if (calculate_filtered_noise(FrequencyPeak(target), sources[target], freqs, config)) {
+            healthy_peaks |= 1U << target;
+        }
+    }
+
+    const FrequencyPeak center = sources[FrequencyPeak::CENTER] != FrequencyPeak::NONE ? sources[FrequencyPeak::CENTER] : FrequencyPeak::CENTER;
+    weighted_center_freq_hz = freqs.get_weighted_frequency(center);
+    _thread_state._center_peak[_update_axis] = center;
 
     update_snr_values(freqs);
 

@@ -437,6 +437,56 @@ TEST(GyroFFTTracking, AlternatingSignals)
 }
 
 /*
+  two signals on one axis of which only one is above the detection threshold at a time, as seen in flight
+  at zero throttle: a steady one that dips below it while the other comes in bursts. Each keeps its own
+  tracked peak and its own notch. A tracked peak that has a signal is not given the other signal, which
+  would move it back and forth between the two
+ */
+TEST(GyroFFTTracking, SignalsTakingTurns)
+{
+    ReplayGyroFFT replay(OPTION_POST_FILTER | OPTION_FIXED_PEAKS);
+    float freqs[NUM_PEAKS];
+    const float steady_hz = 175;
+    const float burst_hz = 410;
+
+    replay.set_line(PITCH, 0, steady_hz, 1);
+    replay.run(40);
+    ASSERT_TRUE(replay.has_notch_at(PITCH, steady_hz));
+
+    uint16_t frames_between = 0;
+    uint16_t burst_frames_without_notch = 0;
+    uint16_t steady_frames_without_notch = 0;
+    uint16_t frames_with_both = 0;
+    for (uint8_t cycle = 0; cycle < 8; cycle++) {
+        for (const bool burst : {true, false}) {
+            replay.set_line(PITCH, 0, steady_hz, burst ? 0.1f : 1);
+            replay.set_line(PITCH, 1, burst_hz, burst ? 2 : 0);
+            for (uint8_t frame = 0; frame < 12; frame++) {
+                replay.run();
+                const uint8_t count = replay.notch_freqs_hz(PITCH, freqs);
+                for (uint8_t i = 0; i < count; i++) {
+                    if (freqs[i] > steady_hz + 2 * replay.bin_resolution_hz() && freqs[i] < burst_hz - 2 * replay.bin_resolution_hz()) {
+                        frames_between++;
+                    }
+                }
+                // a signal fills the window after four frames
+                if (frame >= 4 && !replay.has_notch_at(PITCH, burst ? burst_hz : steady_hz)) {
+                    (burst ? burst_frames_without_notch : steady_frames_without_notch)++;
+                }
+                if (replay.has_notch_at(PITCH, burst_hz) && replay.has_notch_at(PITCH, steady_hz)) {
+                    frames_with_both++;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(frames_between, 0);
+    EXPECT_EQ(burst_frames_without_notch, 0);
+    EXPECT_EQ(steady_frames_without_notch, 0);
+    // the notch of the signal that has gone stays for the frames its tracked peak is carried
+    EXPECT_GE(frames_with_both, 8 * 2 * 4);
+}
+
+/*
   a signal that moves slowly is still smoothed with the option: the peak follows it without a jump
   and lags it
  */
