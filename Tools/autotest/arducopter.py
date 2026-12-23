@@ -8835,6 +8835,96 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             raise NotAchievedException("%.2f and %.2f of the peaks left, %.2f and %.2f with the tracking for motor noise" %
                                        (fixed_left[0], fixed_left[1], left[0], left[1]))
 
+    def GyroFFTNoYaw(self):
+        """Leave the yaw gyro out of the FFT."""
+        roll_hz = 180
+        pitch_hz = 260
+        self.set_parameters({
+            "AHRS_EKF_TYPE": 10,
+            "EK2_ENABLE": 0,
+            "EK3_ENABLE": 0,
+            "INS_GYRO_FILTER": 300,
+            "INS_FAST_SAMPLE": 0,
+            "LOG_BITMASK": 958,
+            "LOG_DISARMED": 0,
+            "LOG_FILE_RATEMAX": 0,  # every FFT cycle
+            "SIM_DRIFT_SPEED": 0,
+            "SIM_DRIFT_TIME": 0,
+            "SIM_GYR1_RND": 5,
+            # a noise peak at a different frequency on each axis
+            "SIM_VIB_FREQ_X": roll_hz,
+            "SIM_VIB_FREQ_Y": pitch_hz,
+            "SIM_VIB_FREQ_Z": 330,
+            "FFT_ENABLE": 1,
+            "FFT_MINHZ": 110,
+            "FFT_MAXHZ": 420,
+            "FFT_SNR_REF": 10,
+            "FFT_WINDOW_SIZE": 64,
+            "FFT_WINDOW_OLAP": 0.75,
+            "FFT_SAMPLE_MODE": 0,
+            "INS_HNTCH_ENABLE": 1,
+            "INS_HNTCH_MODE": 4,
+            "INS_HNTCH_REF": 1.0,
+            "INS_HNTCH_FREQ": 110,
+            "INS_HNTCH_BW": 36,
+            "INS_HNTCH_ATT": 40,
+            "INS_HNTCH_HMNCS": 1,
+            "INS_HNTCH_OPTS": 2 | 128,  # notches per axis
+        })
+
+        def hover_and_count(fft_options):
+            """hover and return the FFT cycles of each axis and the notch frequencies that were logged"""
+            self.set_parameter("FFT_OPTIONS", fft_options)
+            self.reboot_sitl()
+            # the noise of the FFT has to be calibrated without yaw as well, or the vehicle does not arm
+            self.takeoff(10, mode="ALT_HOLD")
+            tstart, tend, hover_throttle = self.hover_for_interval(10)
+            self.do_RTL()
+
+            cycles = [0, 0, 0]
+            notch = []
+            dfreader = self.dfreader_for_current_onboard_log()
+            while True:
+                m = dfreader.recv_match(type=['FTN', 'FTN3'])
+                if m is None:
+                    break
+                if not tstart * 1.0e6 < m.TimeUS < tend * 1.0e6:
+                    continue
+                if m.get_type() == 'FTN3':
+                    cycles[m.Id] += 1
+                elif m.I == 0:
+                    notch.append((m.NF1, m.NF2, m.NF3, m.NF4, m.NF5, m.NF6, m.NF7, m.NF8, m.NF9))
+            notch = numpy.array(notch)
+            on_roll = numpy.mean(numpy.any(numpy.abs(notch[:, 0:3] - roll_hz) < 8, axis=1))
+            on_pitch = numpy.mean(numpy.any(numpy.abs(notch[:, 3:6] - pitch_hz) < 8, axis=1))
+            yaw_notches = numpy.sum(notch[:, 6:9] > 0)
+            self.progress("FFT options %u: cycles on roll, pitch and yaw %s, notch on the roll peak %.2f and on the pitch "
+                          "peak %.2f of %u records, %u notch frequencies on yaw" %
+                          (fft_options, cycles, on_roll, on_pitch, len(notch), yaw_notches))
+            return cycles, on_roll, on_pitch, len(notch), yaw_notches
+
+        self.start_subtest("Hover with the FFT on all axes")
+        cycles, on_roll, on_pitch, records, yaw_notches = hover_and_count(1 | 4)
+        if min(cycles) < 300:
+            raise NotAchievedException("Expected FFT cycles on all axes, got %s" % cycles)
+        if yaw_notches == 0:
+            raise NotAchievedException("Expected the notches of roll and pitch on yaw")
+
+        self.start_subtest("Hover with yaw left out of the FFT")
+        no_yaw_cycles, on_roll, on_pitch, records, yaw_notches = hover_and_count(1 | 4 | 8)
+        if no_yaw_cycles[2] != 0:
+            raise NotAchievedException("Did not expect FFT cycles on yaw, got %u" % no_yaw_cycles[2])
+        if yaw_notches != 0:
+            raise NotAchievedException("Did not expect a notch on yaw, got %u notch frequencies" % yaw_notches)
+        # roll and pitch have as many cycles as before and their notches
+        for axis in range(2):
+            if abs(no_yaw_cycles[axis] - cycles[axis]) > cycles[axis] * 0.1:
+                raise NotAchievedException("Expected %u FFT cycles on axis %u, got %u" %
+                                           (cycles[axis], axis, no_yaw_cycles[axis]))
+        if records < 50 or on_roll < 0.9 or on_pitch < 0.9:
+            raise NotAchievedException("Notch on the roll peak in %.2f and on the pitch peak in %.2f of %u records" %
+                                       (on_roll, on_pitch, records))
+
     def GyroFFTMotorNoiseCheck(self):
         """Use FFT to detect post-filter motor noise."""
         # basic gyro sample rate test
@@ -17306,6 +17396,7 @@ return update, 1000
             self.GyroFFTPostFilter,
             Test(self.GyroFFTPerAxis, speedup=8),
             Test(self.GyroFFTFixedPeaks, speedup=3),
+            Test(self.GyroFFTNoYaw, speedup=1),
             self.GyroFFTMotorNoiseCheck,
             self.CompassReordering,
             self.SixCompassCalibrationAndReordering,
