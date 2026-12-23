@@ -960,21 +960,27 @@ uint8_t AP_GyroFFT::get_weighted_noise_center_frequencies_hz(uint8_t num_freqs, 
 
     if (_config._track_fixed_peaks) {
         // a peak that has lost its signal keeps its frequency, so use the peaks that are healthy, which
-        // need not be the first ones. One that is healthy on roll and on pitch is weighted as below
+        // need not be the first ones. One that is healthy on roll and on pitch is weighted as below.
+        // Each peak has its place in the list, with zero if it is not healthy, see
+        // get_axis_noise_center_frequencies_hz()
         const uint8_t roll_peaks = _harmonic_peak == FFT_HARMONIC_FIT_TRACK_PITCH ? 0 : _healthy_peaks.x;
         const uint8_t pitch_peaks = _harmonic_peak == FFT_HARMONIC_FIT_TRACK_ROLL ? 0 : _healthy_peaks.y;
-        uint8_t tracked_peaks = 0;
-        for (uint8_t i = 0; i < FrequencyPeak::MAX_TRACKED_PEAKS && tracked_peaks < num_freqs; i++) {
+        uint8_t listed_peaks = 0;
+        for (uint8_t i = 0; i < FrequencyPeak::MAX_TRACKED_PEAKS && i < num_freqs; i++) {
             const uint8_t peak = 1U << i;
             if (roll_peaks & pitch_peaks & peak) {
-                freqs[tracked_peaks++] = get_weighted_freq_hz(FrequencyPeak(i));
+                freqs[i] = get_weighted_freq_hz(FrequencyPeak(i));
             } else if (roll_peaks & peak) {
-                freqs[tracked_peaks++] = get_noise_center_freq_hz(FrequencyPeak(i)).x;    // X-axis
+                freqs[i] = get_noise_center_freq_hz(FrequencyPeak(i)).x;    // X-axis
             } else if (pitch_peaks & peak) {
-                freqs[tracked_peaks++] = get_noise_center_freq_hz(FrequencyPeak(i)).y;    // Y-axis
+                freqs[i] = get_noise_center_freq_hz(FrequencyPeak(i)).y;    // Y-axis
+            } else {
+                freqs[i] = 0.0f;
+                continue;
             }
+            listed_peaks = i + 1;
         }
-        return tracked_peaks;
+        return listed_peaks;
     }
 
     // pitch was good or required, roll was not, use pitch only
@@ -1011,15 +1017,21 @@ uint8_t AP_GyroFFT::get_axis_noise_center_frequencies_hz(uint8_t axis, uint8_t n
     if (analysis_enabled() && axis < 2 && (_health[axis] > 0 || using_post_filter_samples())) {
         if (_config._track_fixed_peaks) {
             // a peak that has lost its signal keeps its frequency, so use the peaks that are healthy,
-            // which need not be the first ones
+            // which need not be the first ones. Each peak has its place in the list, with zero if it
+            // is not healthy, which switches its notch off. The notch on a signal then stays the same
+            // one when another peak comes or goes. In a list without gaps it would become another
+            // notch, which first has to move there from the frequency it had
             const uint8_t healthy_peaks = _healthy_peaks[axis];
-            uint8_t tracked_peaks = 0;
-            for (uint8_t i = 0; i < FrequencyPeak::MAX_TRACKED_PEAKS && tracked_peaks < num_freqs; i++) {
+            uint8_t listed_peaks = 0;
+            for (uint8_t i = 0; i < FrequencyPeak::MAX_TRACKED_PEAKS && i < num_freqs; i++) {
                 if (healthy_peaks & (1U << i)) {
-                    freqs[tracked_peaks++] = get_noise_center_freq_hz(FrequencyPeak(i))[axis];
+                    freqs[i] = get_noise_center_freq_hz(FrequencyPeak(i))[axis];
+                    listed_peaks = i + 1;
+                } else {
+                    freqs[i] = 0.0f;
                 }
             }
-            return tracked_peaks;
+            return listed_peaks;
         }
         const uint8_t tracked_peaks = MIN(_health[axis], num_freqs);
         for (uint8_t i = 0; i < tracked_peaks; i++) {

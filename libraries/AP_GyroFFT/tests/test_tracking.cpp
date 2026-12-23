@@ -171,7 +171,23 @@ public:
     }
 
     // the frequencies that a notch filter of this axis is given
+    // the frequencies that the notches of an axis are set to, without the notches that are off
     uint8_t notch_freqs_hz(uint8_t axis, float freqs[NUM_PEAKS]) const
+    {
+        float stages[NUM_PEAKS];
+        const uint8_t num_stages = stage_freqs_hz(axis, stages);
+        uint8_t count = 0;
+        for (uint8_t i = 0; i < num_stages; i++) {
+            if (is_positive(stages[i])) {
+                freqs[count++] = stages[i];
+            }
+        }
+        return count;
+    }
+
+    // the list of frequencies for the notches of an axis as the notch filter gets it: one place for each
+    // notch, zero for a notch that is off
+    uint8_t stage_freqs_hz(uint8_t axis, float freqs[NUM_PEAKS]) const
     {
         return fft->get_axis_noise_center_frequencies_hz(axis, NUM_PEAKS, freqs);
     }
@@ -449,9 +465,24 @@ TEST(GyroFFTTracking, SignalsTakingTurns)
     const float steady_hz = 175;
     const float burst_hz = 410;
 
+    // the burst first, so that the steady signal does not have the first tracked peak
+    replay.set_line(PITCH, 1, burst_hz, 2);
+    replay.run(40);
+    replay.set_line(PITCH, 1, burst_hz, 0);
     replay.set_line(PITCH, 0, steady_hz, 1);
     replay.run(40);
     ASSERT_TRUE(replay.has_notch_at(PITCH, steady_hz));
+    ASSERT_FALSE(replay.has_notch_at(PITCH, burst_hz));
+
+    // which notch the steady signal has
+    float stages[NUM_PEAKS];
+    replay.stage_freqs_hz(PITCH, stages);
+    uint8_t steady_stage = 0;
+    while (steady_stage < NUM_PEAKS - 1 && fabsf(stages[steady_stage] - steady_hz) > 12) {
+        steady_stage++;
+    }
+    ASSERT_GT(steady_stage, 0);
+    uint16_t frames_on_other_stage = 0;
 
     uint16_t frames_between = 0;
     uint16_t burst_frames_without_notch = 0;
@@ -476,10 +507,17 @@ TEST(GyroFFTTracking, SignalsTakingTurns)
                 if (replay.has_notch_at(PITCH, burst_hz) && replay.has_notch_at(PITCH, steady_hz)) {
                     frames_with_both++;
                 }
+                // the notch of the steady signal is the same one whether the burst has a notch or not,
+                // it does not have to move there from the frequency of the burst
+                const uint8_t num_stages = replay.stage_freqs_hz(PITCH, stages);
+                if (replay.has_notch_at(PITCH, steady_hz) && (steady_stage >= num_stages || fabsf(stages[steady_stage] - steady_hz) > 12)) {
+                    frames_on_other_stage++;
+                }
             }
         }
     }
     EXPECT_EQ(frames_between, 0);
+    EXPECT_EQ(frames_on_other_stage, 0);
     EXPECT_EQ(burst_frames_without_notch, 0);
     EXPECT_EQ(steady_frames_without_notch, 0);
     // the notch of the signal that has gone stays for the frames its tracked peak is carried
