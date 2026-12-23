@@ -386,6 +386,8 @@ void AP_OSD_ParamScreen::modify_configured_parameter(uint8_t number, Event ev)
         setting._param_idx.set(setting._current_token.idx);
         setting._param = param;
         setting._type.set(AP_OSD_ParamSetting::Type::NONE);
+        // the range and increment were those of the old parameter
+        setting.guess_ranges(true);
         // force update() to refresh the token
         setting._current_token.key = 0;
         setting._current_token.idx = 0;
