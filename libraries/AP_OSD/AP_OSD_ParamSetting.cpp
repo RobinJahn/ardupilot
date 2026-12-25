@@ -236,11 +236,11 @@ static const char* FS_OPTIONS[] = {
 };
 
 static const char* THR_FS_ACT[] = {
-    "NONE", "RTL", "CONT", "LAND", "SRTL_RTL", "SRTL_LAND"
+    "NONE", "RTL", "CONT", "LAND", "SRTL_RTL", "SRTL_LAND", "AUTORTL_RTL", "BRAKE_LAND"
 };
 
 static const char* FS_ACT[] = {
-    "NONE", "LAND", "RTL", "SRTL_RTL", "SRTL_LAND", "TERM"
+    "NONE", "LAND", "RTL", "SRTL_RTL", "SRTL_LAND", "TERM", "AUTORTL_RTL", "BRAKE_LAND"
 };
 
 // copter parameters
@@ -250,8 +250,8 @@ const AP_OSD_ParamSetting::ParamMetadata AP_OSD_ParamSetting::_param_metadata[un
     { 0, 105, 1, ARRAY_SIZE(AUX_OPTIONS), AUX_OPTIONS },                        // OSD_PARAM_AUX_FUNCTION
     { 0, 28, 1,  ARRAY_SIZE(FLTMODES), FLTMODES },                              // OSD_PARAM_FLIGHT_MODE
     { 0, 3, 1,   ARRAY_SIZE(FS_OPTIONS), FS_OPTIONS },                          // OSD_PARAM_FAILSAFE_ACTION
-    { 0, 5, 1,   ARRAY_SIZE(FS_ACT), FS_ACT },                                  // OSD_PARAM_FAILSAFE_ACTION_1
-    { 0, 5, 1,   ARRAY_SIZE(THR_FS_ACT), THR_FS_ACT },                          // OSD_PARAM_FAILSAFE_ACTION_2
+    { 0, 7, 1,   ARRAY_SIZE(FS_ACT), FS_ACT },                                  // OSD_PARAM_FAILSAFE_ACTION_1
+    { 0, 7, 1,   ARRAY_SIZE(THR_FS_ACT), THR_FS_ACT },                          // OSD_PARAM_FAILSAFE_ACTION_2
 };
 
 #else
