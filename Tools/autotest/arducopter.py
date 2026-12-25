@@ -11734,10 +11734,35 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             raise NotAchievedException("Expected BATT_FS_LOW_ACT with type %u, got %s with type %u" %
                                        (mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1, m.param_id, m.config_type))
 
+        self.start_subtest("The failsafe actions above Terminate")
+        config(3, "BATT_FS_LOW_ACT", mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_1)
+        config(4, "FS_THR_ENABLE", mavutil.mavlink.OSD_PARAM_FAILSAFE_ACTION_2)
+        self.set_parameters({
+            "BATT_FS_LOW_ACT": 6,    # Auto DO_LAND_START or RTL
+            "FS_THR_ENABLE": 7,      # Brake or Land
+        })
+        show_menu()
+        menu_down()    # slot 2
+        menu_down()    # slot 3
+        menu_enter()
+        menu_up()
+        self.assert_parameter_value("BATT_FS_LOW_ACT", 7)
+        menu_up()      # the last action, the value stays
+        self.assert_parameter_value("BATT_FS_LOW_ACT", 7)
+        menu_exit()
+        menu_down()    # slot 4
+        menu_enter()
+        menu_down()
+        self.assert_parameter_value("FS_THR_ENABLE", 6)
+        menu_exit()
+        assert_range(3, 0, 7, 1)
+        assert_range(4, 0, 7, 1)
+
         # the slots as they were
         config(1, "ATC_RAT_RLL_P", mavutil.mavlink.OSD_PARAM_NONE)
         config(2, "ATC_RAT_RLL_D", mavutil.mavlink.OSD_PARAM_NONE)
         config(3, "ATC_RAT_RLL_FLTD", mavutil.mavlink.OSD_PARAM_NONE)
+        config(4, "ATC_RAT_PIT_P", mavutil.mavlink.OSD_PARAM_NONE)
         self.reboot_sitl()
 
     def FlyRangeFinderMAVlink(self):
